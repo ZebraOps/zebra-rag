@@ -11,7 +11,7 @@ app:
 database:
   server: "192.168.192.87:5432"
   user: "postgres"
-  password: "postgres123"
+  password: ""   # 由环境变量注入
   database: "zebra_rag"
 
 # JWT配置（必须与ZebraGateway和ZebraRBAC一致）
@@ -56,7 +56,7 @@ nacos:
   group: "DEFAULT_GROUP"
   data_id: "zebra-rag.yaml"
   username: "nacos"
-  password: "nacos"
+  password: ""   # 由环境变量注入
 
 # 日志配置
 logging:

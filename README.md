@@ -16,7 +16,7 @@
 
 **Zebra-RAG** 是一个面向 DevOps/SRE 场景的 RAG (检索增强生成) 知识库服务，支持故障案例管理、SOP 模板、智能问答。基于 PostgreSQL + pgvector 构建向量存储，集成腾讯 CodingPlan glm-5 模型，为运维团队提供智能知识检索与生成能力。
 
-> 项目主页：[https://github.com/ZebraOps/ZebraRAG](https://github.com/ZebraOps/ZebraRAG)
+> 项目主页：[https://gitlab.com/zebra-ops/zebra-rag](https://gitlab.com/zebra-ops/zebra-rag)
 
 ---
 
@@ -53,12 +53,28 @@
 
 ---
 
+## 🧭 在 ZebraOps 中的位置
+
+知识库与检索服务：文档入库 → 智能分块 → embedding → pgvector → 带引用的问答。
+
+```
+文档上传 → 解析/分块 → embedding → pgvector 入库
+                                      │
+用户提问 ──▶ 召回 top-k ──▶ LLM 组织答案（带出处）
+```
+
+**当前状态（重要）**：RAG 有真实的 embedding → pgvector → LLM 管道，但**尚未接入网关和 MCP**——网关没有 `/rag/query` 路由（实测 404），小马也用不到它。它目前是一个能跑通的独立服务，属于「孤岛」。
+
+下一步计划：给网关补 `/rag/*` 路由 + 一个 `rag_query` MCP 工具，让小马回答问题时能引用平台文档，而不是靠模型自己编。
+
+---
+
 ## ⚡ 快速开始
 
 ### 1. 获取代码
 
 ```bash
-git clone https://github.com/ZebraOps/ZebraRAG.git
+git clone https://gitlab.com/zebra-ops/zebra-rag.git
 cd ZebraRAG
 ```
 
@@ -545,3 +561,52 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 ## 📄 License
 
 本项目采用 MIT 许可证，详见 [LICENSE](./LICENSE) 文件。
+
+## 🧪 测试与质量现状
+
+- **无自动化测试**。
+- 管道可用性靠手工验证：上传文档 → 看 chunk 数 → 提问 → 检查答案里是否带出处。
+
+## ⚠️ 已知限制
+
+- **未接入网关 / MCP**：网关 `/rag/query` 404，小马无法调用（最大的缺口）。
+- **embedding 依赖外部模型额度**：额度用尽时入库静默失败，只体现在日志。
+- **无重排（rerank）**：召回质量靠 top-k 和分块策略。
+- **没有增量索引**：文档改了要整篇重入库。
+
+---
+
+## 🔐 凭据与配置
+
+本仓库**不含任何真实凭据**：
+
+- `.env` / `deploy/local/stack.env` 已从版本库移除并加入 `.gitignore`，只保留 `.env.example` / `stack.env.example` 模板。
+- 配置文件（`config/configs.yaml`）中的 `DatabaseURL`、`JWTSecret`、`JenkinsPass`、`GitLabToken`、`redis.password` 等字段已清空，一律由环境变量注入。
+- 需要本地运行时：`cp .env.example .env` 后填自己的值。
+
+| 变量 | 用途 |
+|---|---|
+| `SECRET_KEY` / `ZEBRA_GW_APP_JWTSECRET` | JWT 签名密钥，RBAC 与 Gateway 必须一致 |
+| `PG_*` / `ZEBRA_APP_DATABASEURL` | PostgreSQL 连接 |
+| `ZEBRA_APP_JENKINSPASS`、`ZEBRA_APP_GITLABTOKEN` | 外部系统凭据 |
+
+> 历史提交里可能仍残留早期明文口令。仓库为私有，但**建议轮换** Jenkins / GitLab / PG 口令，并把轮换后的值只放在本地 `.env`。
+
+## 🔗 相关仓库
+
+平台按仓库拆分，均托管在私有 GitLab（ZebraOps 组）：
+
+| 仓库 | 角色 |
+|---|---|
+| [ZebraAdmin](https://gitlab.com/zebra-ops/zebra-admin) | 前端控制台 |
+| [ZebraGateway](https://gitlab.com/zebra-ops/zebra-gateway) | API 网关（鉴权 + 反向代理） |
+| [ZebraRBAC](https://gitlab.com/zebra-ops/zebra-rbac) | 身份与权限中心 |
+| [ZebraCICD](https://gitlab.com/zebra-ops/zebra-cicd) | 发布 / K8s 执行中枢 |
+| [ZebraRAG](https://gitlab.com/zebra-ops/zebra-rag) | 知识库与检索 |
+| [ZebraAgent](https://gitlab.com/zebra-ops/zebra-agent) | AI 层：MCP 工具面 + 小马助手 |
+
+## 📚 文档
+
+- 设计系统与前端规范：`DESIGN.md`
+- 平台总览、AI Native 改造记录、运维手册：Notion「ZebraOps」空间
+- 本机落地笔记（含踩坑记录）：Obsidian vault `NumaStudio/300_Engineering/zebra-ops/`

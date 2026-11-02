@@ -16,7 +16,7 @@ app:
 database:
   server: "192.168.192.87:5432"
   user: "postgres"
-  password: "postgres123"
+  password: ""   # 由环境变量注入
   database: "zebra_rag"
 
   # PostgreSQL连接池配置
@@ -95,7 +95,7 @@ nacos:
   group: "DEFAULT_GROUP"
   data_id: "zebra-rag.yaml"
   username: "nacos"
-  password: "nacos"
+  password: ""   # 由环境变量注入
 
   # 配置刷新
   auto_refresh: true
@@ -147,7 +147,7 @@ cache:
     host: "localhost"
     port: 6379
     db: 0
-    password: ""
+    password: ""   # 由环境变量注入
     pool_size: 10
 
 # 监控配置
