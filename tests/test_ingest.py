@@ -1,0 +1,138 @@
+"""Ingest pipeline tests: chunk -> embed -> persist (offline, deterministic)."""
+import math
+
+import pytest
+from sqlalchemy import select
+
+from app.core.rag.pipeline import rag_pipeline
+from app.core.config import get_settings
+from app.models import Chunk
+
+from factories import make_chunk, make_collection, make_document
+from support import fake_vector, VECTOR_DIM
+
+pytestmark = pytest.mark.anyio
+
+CHUNK_SIZE = get_settings().CHUNK_SIZE
+
+
+async def test_short_document_becomes_exactly_one_chunk(db_session, offline_rag):
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, title="Redis 超时", content="redis timeout please check", collection_id=collection.collection_id
+    )
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(chunks) == 1
+    stored = (await db_session.scalars(select(Chunk))).all()
+    assert len(stored) == 1
+    assert stored[0].content == "redis timeout please check"
+    assert stored[0].chunk_index == 0
+    assert stored[0].doc_id == document.doc_id
+    assert stored[0].collection_id == collection.collection_id
+    assert stored[0].chunk_metadata == {
+        "doc_id": document.doc_id,
+        "title": "Redis 超时",
+    }
+    assert len(stored[0].embedding) == VECTOR_DIM
+    assert list(stored[0].embedding) == pytest.approx(fake_vector("redis timeout please check"))
+
+
+async def test_long_document_is_split_into_ordered_chunks(db_session, offline_rag):
+    collection = await make_collection(db_session, "kb-ops")
+    content = "x" * (CHUNK_SIZE * 2 + 200)  # no sentence terminator
+    document = await make_document(db_session, content=content, collection_id=collection.collection_id)
+    expected_count = math.ceil(len(content) / CHUNK_SIZE)
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(chunks) == expected_count == 3
+    stored = (
+        await db_session.scalars(select(Chunk).order_by(Chunk.chunk_index))
+    ).all()
+    assert [chunk.chunk_index for chunk in stored] == [0, 1, 2]
+    assert "".join(chunk.content for chunk in stored) == content
+    assert [len(chunk.content) for chunk in stored] == [CHUNK_SIZE, CHUNK_SIZE, 200]
+    for chunk in stored:
+        assert chunk.chunk_metadata["doc_id"] == document.doc_id
+        assert len(chunk.embedding) == VECTOR_DIM
+        assert any(abs(value) > 0.0 for value in chunk.embedding)
+
+
+async def test_chinese_document_chunks_keep_character_boundaries(db_session, offline_rag):
+    collection = await make_collection(db_session, "kb-ops")
+    content = "数据库连接池耗尽导致请求超时" * 50  # 700 chars
+    document = await make_document(db_session, content=content, collection_id=collection.collection_id)
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(chunks) == 2
+    assert "".join(chunk.content for chunk in chunks) == content
+    assert [len(chunk.content) for chunk in chunks] == [CHUNK_SIZE, 200]
+    for chunk in chunks:
+        assert all("\u4e00" <= char <= "\u9fff" for char in chunk.content)
+
+
+async def test_document_is_embedded_in_a_single_batch_call(db_session, offline_rag):
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, content="y" * (CHUNK_SIZE + 10), collection_id=collection.collection_id
+    )
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(offline_rag.embeddings.calls) == 1
+    assert offline_rag.embeddings.calls[0] == [chunk.content for chunk in chunks]
+
+
+async def test_reingesting_the_same_document_duplicates_chunks(db_session, offline_rag):
+    """Documents the CURRENT behaviour.
+
+    BUG (see report): ``process_document`` always appends chunks; it never
+    removes/replaces the previous generation, so a re-ingest doubles the chunk
+    rows and retrieval returns the same text twice.
+    """
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, content="redis timeout", collection_id=collection.collection_id
+    )
+
+    await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+    await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    stored = (await db_session.scalars(select(Chunk).order_by(Chunk.chunk_id))).all()
+    assert len(stored) == 2
+    assert [chunk.content for chunk in stored] == ["redis timeout", "redis timeout"]
+    assert stored[0].doc_id == stored[1].doc_id == document.doc_id
+
+
+async def test_process_document_ignores_preexisting_chunks_of_other_documents(
+    db_session, offline_rag
+):
+    collection = await make_collection(db_session, "kb-ops")
+    other = await make_document(db_session, title="其他", content="mysql slow query")
+    await make_chunk(db_session, other, "mysql slow query", chunk_index=0)
+    document = await make_document(
+        db_session, content="kafka lag", collection_id=collection.collection_id
+    )
+
+    created = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(created) == 1
+    stored = (await db_session.scalars(select(Chunk).order_by(Chunk.chunk_id))).all()
+    assert [chunk.doc_id for chunk in stored] == [other.doc_id, document.doc_id]

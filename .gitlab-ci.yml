@@ -1,0 +1,56 @@
+# ZebraRAG CI：pytest + pgvector 版的 postgres service（检索用 <=> 距离，普通 postgres 镜像没有 vector 扩展）。
+# 夹具硬锁 PG_DB=zebra_rag_test，并断言库名以 _test 结尾，连不到生产库。
+stages:
+  - verify
+
+test:
+  stage: verify
+  image: python:3.11
+  services:
+    - name: pgvector/pgvector:pg16
+      alias: postgres
+  variables:
+    POSTGRES_USER: zebra
+    POSTGRES_PASSWORD: ci-only-not-a-secret
+    POSTGRES_DB: postgres
+    PG_USER: zebra
+    PG_PASSWORD: ci-only-not-a-secret
+    PG_SERVER: postgres:5432
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.pip-cache"
+  cache:
+    key: pip-$CI_COMMIT_REF_SLUG
+    paths:
+      - .pip-cache/
+  script:
+    - python -V
+    - pip install -q -r requirements.txt pytest httpx
+    # 建测试库并装 vector 扩展（扩展要装在目标库里）
+    - |
+      python - <<'PY'
+      import os, time
+      import psycopg2
+      from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+      base = dict(host="postgres", port=5432, user=os.environ["PG_USER"],
+                  password=os.environ["PG_PASSWORD"], dbname="postgres")
+      for attempt in range(30):
+          try:
+              conn = psycopg2.connect(**base)
+              break
+          except psycopg2.OperationalError:
+              time.sleep(2)
+      else:
+          raise SystemExit("postgres 未就绪")
+      conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+      with conn.cursor() as cur:
+          cur.execute("SELECT 1 FROM pg_database WHERE datname='zebra_rag_test'")
+          if not cur.fetchone():
+              cur.execute('CREATE DATABASE "zebra_rag_test"')
+      conn.close()
+
+      tconn = psycopg2.connect(**{**base, "dbname": "zebra_rag_test"})
+      tconn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+      with tconn.cursor() as cur:
+          cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+      tconn.close()
+      PY
+    - python -m pytest -q
