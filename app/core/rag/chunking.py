@@ -57,8 +57,12 @@ class TextChunker:
             # 计算分块结束位置
             end = start + self.chunk_size
 
-            # 尝试在句子边界分块
-            if end < len(text):
+            ended = end >= len(text)
+            if ended:
+                # 最后一块直接吃到结尾：加了重叠之后收尾位置会比原文末尾早 overlap 个字符，
+                # 不特判就会多出一块「整块都是重叠」的尾巴，检索时白占名额。
+                end = len(text)
+            else:
                 # 向后查找最近的句子结束符（。！？\n）
                 boundary = self._find_sentence_boundary(text, end)
                 if boundary:
@@ -76,9 +80,15 @@ class TextChunker:
                 chunk_index += 1
 
             # 下一块的起始位置（考虑重叠）
-            start = end - self.chunk_overlap
-            if start < end:
-                start = end
+            # 原来的写法是 start = end - overlap 后面紧跟 if start < end: start = end，
+            # 因为 overlap > 0 时 start 恒小于 end，重叠每次都被抹掉 → 分块之间一个字符都不共享。
+            # 这里改成：重叠生效，但必须保证向前推进，否则 overlap >= chunk_size 时会死循环。
+            # 注意：要用边界调整之后的 end 判断，不能用循环开头那个 ended，
+            # 否则「句子边界把 end 推到了末尾」的情况仍会多出一块纯重叠尾巴。
+            if end >= len(text):
+                break
+            next_start = end - self.chunk_overlap
+            start = next_start if next_start > start else end
 
         return chunks
 

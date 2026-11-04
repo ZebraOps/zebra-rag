@@ -4,6 +4,14 @@ import pytest
 from app.core.rag.chunking import TextChunker
 
 
+def _reassemble(contents, overlap):
+    """按 overlap 把分块拼回原文（G1 修好后分块之间会共享字符）。"""
+    out = contents[0]
+    for content in contents[1:]:
+        out += content[overlap:]
+    return out
+
+
 def test_short_text_returns_exactly_one_chunk():
     chunker = TextChunker(chunk_size=100, chunk_overlap=10)
 
@@ -38,29 +46,26 @@ def test_long_text_is_split_and_reassembles_to_original():
     text = "abcdefghij" * 12  # 120 chars, no sentence terminator
     chunker = TextChunker(chunk_size=50, chunk_overlap=10)
 
-    chunks = chunker.chunk_text(text)
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
 
-    assert [len(chunk["content"]) for chunk in chunks] == [50, 50, 20]
-    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2]
-    assert "".join(chunk["content"] for chunk in chunks) == text
+    # 120 字符 / 每块 50 / 重叠 10 → 起点 0、40、80，长度 50/50/40
+    assert [len(c) for c in contents] == [50, 50, 40]
+    assert _reassemble(contents, 10) == text
 
 
 def test_chinese_text_is_cut_on_character_boundaries():
     text = "数据库连接池耗尽导致请求超时" * 8  # 14 chars * 8 = 112 chars
     chunker = TextChunker(chunk_size=50, chunk_overlap=10)
 
-    chunks = chunker.chunk_text(text)
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
 
-    assert [len(chunk["content"]) for chunk in chunks] == [50, 50, 12]
-    assert [chunk["content"] for chunk in chunks] == [
-        text[0:50],
-        text[50:100],
-        text[100:112],
-    ]
+    assert [len(c) for c in contents] == [50, 50, 32]
+    assert contents == [text[0:50], text[40:90], text[80:112]]
+    assert _reassemble(contents, 10) == text
     # no replacement characters / broken code points
-    for chunk in chunks:
-        assert "\ufffd" not in chunk["content"]
-        assert all("\u4e00" <= char <= "\u9fff" for char in chunk["content"])
+    for content in contents:
+        assert "\ufffd" not in content
+        assert all("\u4e00" <= char <= "\u9fff" for char in content)
 
 
 def test_every_chunk_carries_the_same_metadata():
@@ -69,27 +74,36 @@ def test_every_chunk_carries_the_same_metadata():
 
     chunks = chunker.chunk_text("x" * 55, metadata=metadata)
 
-    assert len(chunks) == 3
+    assert len(chunks) == 4
     assert all(chunk["metadata"] == metadata for chunk in chunks)
 
 
-def test_chunk_overlap_is_currently_not_applied():
-    """Documents the CURRENT behaviour.
+def test_chunk_overlap_is_applied():
+    """G1 已修：相邻分块必须共享 overlap 个字符。
 
-    BUG (see report): ``start = end - self.chunk_overlap`` is immediately
-    followed by ``if start < end: start = end``, so the overlap is always
-    discarded and neighbouring chunks never share characters.
+    原实现 ``start = end - overlap`` 后面紧跟 ``if start < end: start = end``，
+    因为 overlap > 0 时条件恒真，重叠每次都被抹掉 —— 配置项存在但完全无效。
     """
     text = "".join(chr(ord("a") + i % 26) for i in range(60))
     chunker = TextChunker(chunk_size=20, chunk_overlap=5)
 
-    chunks = chunker.chunk_text(text)
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
 
-    assert [chunk["content"] for chunk in chunks] == [
-        text[0:20],
-        text[20:40],
-        text[40:60],
-    ]
+    assert len(contents) == 4
+    assert contents[0] == text[0:20]
+    for prev, nxt in zip(contents, contents[1:]):
+        assert nxt.startswith(prev[-5:]), f"相邻分块没有共享 5 个字符：{prev!r} / {nxt!r}"
+
+
+def test_chunk_overlap_larger_than_chunk_size_does_not_loop_forever():
+    """overlap >= chunk_size 时的保护：必须仍然推进，不能死循环。"""
+    text = "".join(chr(ord("a") + i % 26) for i in range(60))
+    chunker = TextChunker(chunk_size=10, chunk_overlap=20)
+
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
+
+    assert len(contents) >= 2
+    assert "".join(contents) != ""
 
 
 def test_zero_overlap_constructor_argument_is_replaced_by_default():
@@ -151,7 +165,7 @@ def test_markdown_sections_are_split_by_heading():
     )
     # the long section was split into several chunks
     assert len(chunks) >= 2
-    long_section = "".join(chunk["content"] for chunk in chunks[1:])
+    long_section = _reassemble([chunk["content"] for chunk in chunks[1:]], 5)
     # chunk_text collapses whitespace, so the heading newline becomes a space
     assert long_section == "## 详情 " + "细节。" * 15
 

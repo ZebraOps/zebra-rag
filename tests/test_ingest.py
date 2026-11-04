@@ -14,6 +14,15 @@ from support import fake_vector, VECTOR_DIM
 pytestmark = pytest.mark.anyio
 
 CHUNK_SIZE = get_settings().CHUNK_SIZE
+CHUNK_OVERLAP = get_settings().CHUNK_OVERLAP
+
+
+def _reassemble(contents, overlap):
+    """按 overlap 把分块拼回原文（G1 修好后分块之间会共享字符）。"""
+    out = contents[0]
+    for content in contents[1:]:
+        out += content[overlap:]
+    return out
 
 
 async def test_short_document_becomes_exactly_one_chunk(db_session, offline_rag):
@@ -56,8 +65,10 @@ async def test_long_document_is_split_into_ordered_chunks(db_session, offline_ra
         await db_session.scalars(select(Chunk).order_by(Chunk.chunk_index))
     ).all()
     assert [chunk.chunk_index for chunk in stored] == [0, 1, 2]
-    assert "".join(chunk.content for chunk in stored) == content
-    assert [len(chunk.content) for chunk in stored] == [CHUNK_SIZE, CHUNK_SIZE, 200]
+    contents = [chunk.content for chunk in stored]
+    assert _reassemble(contents, CHUNK_OVERLAP) == content
+    # 起点 0/450/900，最后一块吃到结尾 1200
+    assert [len(c) for c in contents] == [CHUNK_SIZE, CHUNK_SIZE, len(content) - 2 * (CHUNK_SIZE - CHUNK_OVERLAP)]
     for chunk in stored:
         assert chunk.chunk_metadata["doc_id"] == document.doc_id
         assert len(chunk.embedding) == VECTOR_DIM
@@ -74,8 +85,9 @@ async def test_chinese_document_chunks_keep_character_boundaries(db_session, off
     )
 
     assert len(chunks) == 2
-    assert "".join(chunk.content for chunk in chunks) == content
-    assert [len(chunk.content) for chunk in chunks] == [CHUNK_SIZE, 200]
+    contents = [chunk.content for chunk in chunks]
+    assert _reassemble(contents, CHUNK_OVERLAP) == content
+    assert [len(c) for c in contents] == [CHUNK_SIZE, len(content) - (CHUNK_SIZE - CHUNK_OVERLAP)]
     for chunk in chunks:
         assert all("\u4e00" <= char <= "\u9fff" for char in chunk.content)
 

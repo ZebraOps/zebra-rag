@@ -53,8 +53,12 @@ class RetrievalService:
             doc_query = select(Document.doc_id).where(Document.doc_type.in_(doc_types))
             result = await db.execute(doc_query)
             doc_ids = [row[0] for row in result.fetchall()]
-            if doc_ids:
-                query = query.where(Chunk.doc_id.in_(doc_ids))
+            # 没有匹配的文档类型时必须返回空结果。
+            # 原写法 if doc_ids: 在没命中时把过滤条件整个丢掉，等于「按类型筛选」变成「不筛选」，
+            # 用户问 A 类文档却拿到整个知识库的分块 —— 跨库泄漏。
+            if not doc_ids:
+                return []
+            query = query.where(Chunk.doc_id.in_(doc_ids))
 
         # 向量相似度计算（pgvector）
         # 使用余弦相似度

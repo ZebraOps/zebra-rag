@@ -109,13 +109,11 @@ async def test_search_filters_by_doc_type(corpus):
     assert results[0].doc_id == corpus.practice.doc_id
 
 
-async def test_search_with_unmatched_doc_type_returns_every_chunk(corpus):
-    """Documents the CURRENT behaviour.
+async def test_search_with_unmatched_doc_type_returns_nothing(corpus):
+    """G5 已修：类型过滤没命中文档时必须返回空，而不是返回全库分块。
 
-    BUG (see report): when ``doc_types`` matches no document the filter is
-    silently dropped (``if doc_ids:``), so the caller gets every chunk in the
-    database instead of an empty result — a cross-collection data leak for
-    filtered queries.
+    原实现 ``if doc_ids: query = query.where(...)`` —— 没命中时把过滤条件整个丢掉，
+    等于「按类型筛选」退化成「不筛选」，调用方拿到的是整个知识库的内容（跨库泄漏）。
     """
     service = RetrievalService()
 
@@ -123,8 +121,7 @@ async def test_search_with_unmatched_doc_type_returns_every_chunk(corpus):
         fake_vector("redis timeout"), doc_types=["guide"], db=corpus.session
     )
 
-    assert len(results) == 3
-    assert {chunk.content for chunk in results} == {REDIS, MYSQL, KAFKA}
+    assert results == []
 
 
 async def test_search_by_document_orders_by_chunk_index(corpus):
