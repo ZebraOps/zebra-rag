@@ -3,6 +3,7 @@ RAG管道编排
 整合嵌入、检索、LLM生成
 """
 from typing import List, Optional
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Chunk, Document, QueryHistory
@@ -106,6 +107,15 @@ class RAGPipeline:
         # 3. 上下文组装
         context = self._assemble_context(chunks)
 
+        # 批量取来源文档标题（只查命中的这几篇），让「出处」能点回去
+        doc_ids = {c.doc_id for c in chunks[:3]}
+        doc_titles: dict[int, str] = {}
+        if doc_ids:
+            rows = await db.execute(
+                select(Document.doc_id, Document.title).where(Document.doc_id.in_(doc_ids))
+            )
+            doc_titles = {row[0]: row[1] for row in rows.fetchall()}
+
         # 4. 调用LLM生成答案
         answer = await get_llm_client().generate_answer(question, context)
 
@@ -122,11 +132,15 @@ class RAGPipeline:
 
         return {
             "answer": answer,
+            # 出处要能点回去：带上文档标题，前端/MCP 直接把标题摆出来，
+            # 只有 doc_id 的「出处」等于让人自己去库里查。
             "sources": [
                 {
                     "doc_id": chunk.doc_id,
+                    "title": doc_titles.get(chunk.doc_id, f"文档 {chunk.doc_id}"),
+                    "collection_id": chunk.collection_id,
                     "content": chunk.content[:200] + "...",
-                    "chunk_index": chunk.chunk_index
+                    "chunk_index": chunk.chunk_index,
                 }
                 for chunk in chunks[:3]
             ],

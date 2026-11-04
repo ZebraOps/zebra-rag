@@ -8,6 +8,10 @@ from sqlalchemy import select, func
 
 from app.db.session import get_async_db
 from app.models import Document
+from app.core.rag.pipeline import rag_pipeline
+import logging
+
+logger = logging.getLogger(__name__)
 from app.schemas import (
     ResponseModel,
     PageResponseModel,
@@ -47,6 +51,19 @@ async def create_document(
     db.add(doc)
     await db.commit()
     await db.refresh(doc)
+
+    # 入库之后立刻分块 + 嵌入。
+    # 之前这个接口只把文档存进库，process_document 从来没有被任何 API 调用过，
+    # 结果就是：文档"创建成功"、chunks 表永远是 0 行、检索永远返回空。
+    if doc.collection_id:
+        try:
+            await rag_pipeline.process_document(doc, collection_id=doc.collection_id, db=db)
+            doc.status = "processed"
+        except Exception as exc:                          # noqa: BLE001
+            logger.error("文档 %s 分块失败: %s", doc.doc_id, exc)
+            doc.status = "failed"
+        await db.commit()
+        await db.refresh(doc)
 
     return ResponseModel(data=DocumentResponse.model_validate(doc))
 

@@ -58,8 +58,11 @@ async def test_query_returns_answer_sources_and_history(client, corpus, offline_
     assert prompt["context"].startswith(f"[文档1]\n{REDIS}\n")
 
     assert len(data["sources"]) == 3
+    # 出处现在带文档标题（只有 doc_id 的「出处」得让人自己去库里查）
     assert data["sources"][0] == {
         "doc_id": corpus.incident.doc_id,
+        "title": corpus.incident.title,
+        "collection_id": corpus.incident.collection_id,
         "content": REDIS + "...",
         "chunk_index": 0,
     }
