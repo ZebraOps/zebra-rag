@@ -144,19 +144,32 @@ async def test_query_on_empty_knowledge_base_still_answers(client, offline_rag):
     assert data["query_id"] == 1
 
 
-async def test_query_top_k_is_validated_but_not_applied(client, corpus, offline_rag):
-    """Documents the CURRENT behaviour.
+async def test_query_top_k_limits_retrieval_and_sources(client, corpus, offline_rag):
+    """G6 已修：top_k 必须一路传到检索，不能再永远按 settings.TOP_K=10 取。
 
-    BUG (see report): ``QueryRequest.top_k`` is validated (1..20) and then
-    dropped — ``RAGPipeline.query`` accepts no ``top_k`` and never forwards it
-    to ``search_similar_chunks``, so ``top_k=1`` still returns 3 sources.
+    原实现 ``QueryRequest.top_k`` 校验（1..20）后就被丢掉，``RAGPipeline.query``
+    既不接收也不转发，top_k=1 依旧返回 3 条来源、上下文里塞 3 篇文档。
     """
     response = await client.post(
         "/api/query", json={"question": "redis timeout", "top_k": 1}
     )
 
     assert response.status_code == 200
-    assert len(response.json()["data"]["sources"]) == 3
+    data = response.json()["data"]
+    assert len(data["sources"]) == 1
+    assert data["sources"][0]["content"] == REDIS + "..."
+    # 只有 1 条进入 LLM 上下文
+    assert offline_rag.llm.prompts[-1]["context"] == f"[文档1]\n{REDIS}\n"
+
+
+async def test_query_top_k_two_keeps_two_sources(client, corpus, offline_rag):
+    response = await client.post(
+        "/api/query", json={"question": "redis timeout", "top_k": 2}
+    )
+
+    data = response.json()["data"]
+    assert len(data["sources"]) == 2
+    assert offline_rag.llm.prompts[-1]["context"].count("[文档") == 2
 
 
 async def test_query_rejects_empty_question(client):

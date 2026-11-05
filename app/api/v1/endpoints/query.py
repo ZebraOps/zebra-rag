@@ -36,6 +36,7 @@ async def rag_query(
         collection_ids=data.collection_ids,
         doc_types=data.doc_types,
         user_id=int(user_id) if user_id else None,
+        top_k=data.top_k,
         db=db
     )
 

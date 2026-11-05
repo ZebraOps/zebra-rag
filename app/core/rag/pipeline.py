@@ -77,6 +77,7 @@ class RAGPipeline:
         collection_ids: Optional[List[int]] = None,
         doc_types: Optional[List[str]] = None,
         user_id: Optional[int] = None,
+        top_k: Optional[int] = None,
         db: AsyncSession = None
     ) -> dict:
         """
@@ -87,6 +88,7 @@ class RAGPipeline:
             collection_ids: 集合ID过滤
             doc_types: 文档类型过滤
             user_id: 用户ID
+            top_k: 检索返回数量（不传则用配置里的 TOP_K）
             db: 数据库会话
 
         Returns:
@@ -98,6 +100,12 @@ class RAGPipeline:
         """
         settings = get_settings()
 
+        # top_k 从 API 传进来就用它，没传才退回配置默认值。
+        # 原来 QueryRequest.top_k 在校验（1..20）之后被整个丢掉，永远按
+        # settings.TOP_K=10 检索 —— top_k=1 也返回 10 条。
+        if top_k is None:
+            top_k = settings.TOP_K
+
         # 1. 问题嵌入
         query_embedding = await get_embedding_service().embed_query(question)
 
@@ -106,6 +114,7 @@ class RAGPipeline:
             query_embedding,
             collection_ids=collection_ids,
             doc_types=doc_types,
+            top_k=top_k,
             db=db
         )
 
@@ -113,7 +122,10 @@ class RAGPipeline:
         context = self._assemble_context(chunks)
 
         # 批量取来源文档标题（只查命中的这几篇），让「出处」能点回去
-        doc_ids = {c.doc_id for c in chunks[:3]}
+        # sources 与检索结果保持一致（最多 top_k 条），不再写死 3 条：
+        # top_k=1 时只该给 1 条出处，top_k=5 时不该被砍到 3 条。
+        source_chunks = chunks[:top_k]
+        doc_ids = {c.doc_id for c in source_chunks}
         doc_titles: dict[int, str] = {}
         if doc_ids:
             rows = await db.execute(
@@ -147,7 +159,7 @@ class RAGPipeline:
                     "content": chunk.content[:200] + "...",
                     "chunk_index": chunk.chunk_index,
                 }
-                for chunk in chunks[:3]
+                for chunk in source_chunks
             ],
             "query_id": query_history.query_id
         }

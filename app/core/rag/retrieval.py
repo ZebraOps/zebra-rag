@@ -41,6 +41,12 @@ class RetrievalService:
         if top_k is None:
             top_k = self.top_k
 
+        # 空查询向量直接返回空结果。原来会拼出 "[]"::vector 交给 pgvector，
+        # 报 "vector must have at least 1 dimension" 冒成 500；
+        # 检索不到东西不是服务端错误，调用方应当拿到空列表走「无命中」分支。
+        if not query_embedding:
+            return []
+
         # 构建查询
         query = select(Chunk)
 

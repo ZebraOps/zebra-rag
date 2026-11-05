@@ -2,7 +2,6 @@
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy.exc import DBAPIError
 
 from app.core.rag.retrieval import RetrievalService
 
@@ -139,11 +138,13 @@ async def test_search_by_document_returns_empty_for_unknown_document(corpus):
     assert await service.search_by_document(999_999, db=corpus.session) == []
 
 
-async def test_search_with_empty_query_vector_raises_db_error(corpus):
-    """An empty embedding is not validated anywhere; pgvector rejects it."""
+async def test_search_with_empty_query_vector_returns_nothing(corpus):
+    """G10 已修：空向量不再拼成 ``[]::vector`` 让 pgvector 报错冒 500。
+
+    检索不到东西属于「无命中」，返回空列表即可；调用方（query 接口）会带着
+    空上下文继续回答，HTTP 状态码保持 200。
+    """
     service = RetrievalService()
 
-    with pytest.raises(DBAPIError) as exc_info:
-        await service.search_similar_chunks([], db=corpus.session)
+    assert await service.search_similar_chunks([], db=corpus.session) == []
 
-    assert "vector must have at least 1 dimension" in str(exc_info.value)
