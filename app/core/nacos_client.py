@@ -198,6 +198,15 @@ class AsyncNacosConfigService:
             return None
 
 
+def _nacos_addr():
+    """Nacos 地址：空/none/off 视为不启用"""
+    raw = os.getenv('NACOS_SERVER_ADDR', 'localhost:8848')
+    val = (raw or '').strip()
+    if val.lower() in ('', 'none', 'off', 'disabled', 'false'):
+        return None
+    return val
+
+
 class ConfigManager:
     """配置管理器：优先Nacos，fallback本地"""
 
@@ -272,7 +281,9 @@ class ConfigManager:
 
         # Nacos配置
         self.local_config['nacos'] = {
-            'server_addr': os.getenv('NACOS_SERVER_ADDR', 'localhost:8848'),
+            # 本地栈不跑 Nacos：设成 none/off 就当作没配，别去连 localhost:8848。
+            # 之前默认值会让客户端每 8 秒打一行连接失败，一天上万行，把日志埋了。
+            'server_addr': _nacos_addr(),
             'namespace': os.getenv('NACOS_NAMESPACE', ''),
             'group': os.getenv('NACOS_GROUP', 'DEFAULT_GROUP'),
             'data_id': os.getenv('NACOS_DATA_ID', 'zebra-rag.yaml'),
