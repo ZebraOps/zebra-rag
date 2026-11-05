@@ -106,29 +106,69 @@ async def test_document_is_embedded_in_a_single_batch_call(db_session, offline_r
     assert offline_rag.embeddings.calls[0] == [chunk.content for chunk in chunks]
 
 
-async def test_reingesting_the_same_document_duplicates_chunks(db_session, offline_rag):
-    """Documents the CURRENT behaviour.
+async def test_reingesting_the_same_document_is_idempotent(db_session, offline_rag):
+    """G9 已修：同一文档重复 process_document 不能让块翻倍。
 
-    BUG (see report): ``process_document`` always appends chunks; it never
-    removes/replaces the previous generation, so a re-ingest doubles the chunk
-    rows and retrieval returns the same text twice.
+    原实现只 append 新块、从不清理上一代，跑两次就两倍行；
+    检索时同一段文本会被当成多个出处占满 top_k。
     """
     collection = await make_collection(db_session, "kb-ops")
     document = await make_document(
         db_session, content="redis timeout", collection_id=collection.collection_id
     )
 
-    await rag_pipeline.process_document(
+    first = await rag_pipeline.process_document(
         document, collection_id=collection.collection_id, db=db_session
+    )
+    second = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    stored = (await db_session.scalars(select(Chunk).order_by(Chunk.chunk_id))).all()
+    assert len(first) == len(second) == len(stored) == 1
+    assert [chunk.content for chunk in stored] == ["redis timeout"]
+    assert [chunk.chunk_index for chunk in stored] == [0]
+    assert [chunk.doc_id for chunk in stored] == [document.doc_id]
+
+
+async def test_reingest_after_content_change_replaces_old_chunks(db_session, offline_rag):
+    """内容改过再入库必须是「替换」，不能新旧块并存。"""
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, content="redis timeout", collection_id=collection.collection_id
     )
     await rag_pipeline.process_document(
         document, collection_id=collection.collection_id, db=db_session
     )
 
+    document.content = "kafka consumer lag"
+    await db_session.commit()
+    await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
     stored = (await db_session.scalars(select(Chunk).order_by(Chunk.chunk_id))).all()
-    assert len(stored) == 2
-    assert [chunk.content for chunk in stored] == ["redis timeout", "redis timeout"]
-    assert stored[0].doc_id == stored[1].doc_id == document.doc_id
+    assert [chunk.content for chunk in stored] == ["kafka consumer lag"]
+
+
+async def test_reingest_blank_content_clears_previous_chunks(db_session, offline_rag):
+    """正文被清空后重新入库：旧块必须一起清掉，否则已删内容还能被检索到。"""
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, content="redis timeout", collection_id=collection.collection_id
+    )
+    await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    document.content = "   "
+    await db_session.commit()
+    created = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert created == []
+    assert (await db_session.scalars(select(Chunk))).all() == []
 
 
 async def test_process_document_ignores_preexisting_chunks_of_other_documents(

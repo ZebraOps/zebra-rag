@@ -3,7 +3,7 @@ RAG管道编排
 整合嵌入、检索、LLM生成
 """
 from typing import List, Optional
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Chunk, Document, QueryHistory
@@ -41,15 +41,25 @@ class RAGPipeline:
         )
 
         # 空内容 / 纯空白内容不产出任何块：既不能把 content=="" 的空块写进库，
-        # 也没必要为 0 条文本白调一次 embedding 接口。
+        # 也没必要为 0 条文本白调一次 embedding 接口。内容被清空的文档，
+        # 上一代的块同样要清掉，否则被删掉的正文还留在检索结果里。
         if not chunks_data:
+            await db.execute(delete(Chunk).where(Chunk.doc_id == document.doc_id))
+            await db.commit()
             return []
 
         # 2. 批量嵌入
+        # 先嵌入再删除旧块：embedding 失败时抛异常回滚，不能出现「旧块删了、
+        # 新块没写进去」——那等于一次失败的重新入库把知识库清空。
         texts = [chunk["content"] for chunk in chunks_data]
         embeddings = await get_embedding_service().embed_batch(texts)
 
-        # 3. 存储分块
+        # 3. 幂等替换：先删这篇文档上一代的块，再插入新块。
+        # 原来只追加，同一文档第一次入库后再跑一次块就翻倍，检索时同一段
+        # 文本出现两次、白占 top_k 名额。删除与插入在同一个事务（commit 之前）。
+        await db.execute(delete(Chunk).where(Chunk.doc_id == document.doc_id))
+
+        # 4. 存储分块
         chunks = []
         for i, chunk_data in enumerate(chunks_data):
             chunk = Chunk(
