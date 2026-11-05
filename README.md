@@ -24,7 +24,9 @@
 
 - 🎯 **运维场景定制** — 故障案例(incident)、SOP(sop)、指南(guide)、最佳实践(best_practice) 四类文档
 - 🔍 **RAG 智能问答** — 向量检索 + LLM 生成，精准定位知识并生成答案
-- 🧩 **智能分块策略** — 句子边界分块 + Markdown 专用分块，保持语义完整性
+- 🧩 **智能分块策略** — 句子边界分块 + Markdown 专用分块，**相邻分块按 overlap 共享字符**（此前该配置从未生效）
+- 📥 **创建即入库** — `POST /api/documents` 会当场分块 + 嵌入，`status` 变 `processed`（失败变 `failed` 并记日志）
+- 📌 **可回溯出处** — 问答返回的 `sources` 带 `title` / `collection_id`，不只是一个 `doc_id`
 - 🔐 **JWT 认证** — HS256 算法，与 ZebraGateway 无缝集成
 - 📊 **向量存储** — PostgreSQL + pgvector，无需额外向量数据库
 - 🌐 **配置中心** — Nacos 集成，配置优先级: Nacos > 本地 .env > 默认值
@@ -217,7 +219,40 @@ app:
 - **Swagger UI**: [http://localhost:4124/docs](http://localhost:4124/docs)
 - **ReDoc**: [http://localhost:4124/redoc](http://localhost:4124/redoc)
 
+### 主要接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/collections` | 建集合 |
+| GET/PUT/DELETE | `/api/collections/{id}` | 集合读写删 |
+| POST | `/api/documents` | **建文档并立即分块 + 嵌入** |
+| GET | `/api/documents?collection_id=` | 文档列表（分页） |
+| POST | `/api/query` | 问答：`{question, collection_ids?, doc_types?, top_k?}` → `{answer, sources, query_id}` |
+
+### 经网关访问
+
+网关 `service_routes` 里有 `/rag → http://<host>:4124, rewrite=/api`，所以外部统一用 `/rag/*`：
+
+```bash
+curl -s -X POST http://127.0.0.1:4121/rag/query \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"question":"重启服务的步骤","top_k":3}'
+```
+
+MCP 侧对应一个工具 `rag_query`（见 ZebraAgent 仓库 `mcp_server/zebra_mcp/knowledge_tools.py`）。
+
 ---
+
+## 🧪 本地联调（无真实模型额度时）
+
+`ZebraAgent/tools/stub_model_server.py` 提供的本地桩实现了：
+
+- `/v1/chat/completions`：不带 `tools` 的纯文本请求 → 回一段基于检索内容的答案
+- `/v1/embeddings`：1536 维**词袋哈希**向量（确定性、L2 归一化）
+
+在 `deploy/local/stack.env` 里把 `OPENAI_API_BASE` / `LLM_API_ENDPOINT` 指到 `http://127.0.0.1:4199`
+即可全链路跑通。注意：词袋向量只反映**字面重合**，能验证链路，不能评估检索质量。
 
 ## 🌳 目录结构
 
