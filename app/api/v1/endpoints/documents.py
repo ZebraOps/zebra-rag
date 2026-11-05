@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
+from app.api.v1.responses import error_response
 from app.db.session import get_async_db
 from app.models import Document
 from app.core.rag.pipeline import rag_pipeline
@@ -126,7 +127,7 @@ async def get_document(
     doc = result.scalar_one_or_none()
 
     if not doc:
-        return ResponseModel(code=404, message="Document not found")
+        return error_response(404, "Document not found")
 
     return ResponseModel(data=DocumentResponse.model_validate(doc))
 
@@ -143,7 +144,7 @@ async def update_document(
     doc = result.scalar_one_or_none()
 
     if not doc:
-        return ResponseModel(code=404, message="Document not found")
+        return error_response(404, "Document not found")
 
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
@@ -170,7 +171,7 @@ async def delete_document(
     doc = result.scalar_one_or_none()
 
     if not doc:
-        return ResponseModel(code=404, message="Document not found")
+        return error_response(404, "Document not found")
 
     await db.delete(doc)
     await db.commit()

@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
+from app.api.v1.responses import error_response
 from app.db.session import get_async_db
 from app.models import Collection
 from app.schemas import (
@@ -82,7 +83,7 @@ async def get_collection(
     collection = result.scalar_one_or_none()
 
     if not collection:
-        return ResponseModel(code=404, message="Collection not found")
+        return error_response(404, "Collection not found")
 
     return ResponseModel(data=CollectionResponse.model_validate(collection))
 
@@ -99,7 +100,7 @@ async def update_collection(
     collection = result.scalar_one_or_none()
 
     if not collection:
-        return ResponseModel(code=404, message="Collection not found")
+        return error_response(404, "Collection not found")
 
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
@@ -123,7 +124,7 @@ async def delete_collection(
     collection = result.scalar_one_or_none()
 
     if not collection:
-        return ResponseModel(code=404, message="Collection not found")
+        return error_response(404, "Collection not found")
 
     await db.delete(collection)
     await db.commit()

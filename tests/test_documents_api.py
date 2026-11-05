@@ -124,11 +124,15 @@ async def test_get_document_by_id(client):
     assert response.json()["data"] == created
 
 
-async def test_get_missing_document_returns_code_404_in_body(client):
-    """Unknown id: HTTP 200 with ``code: 404`` in the envelope (API design)."""
+async def test_get_missing_document_returns_real_404(client):
+    """G11 已修：找不到必须是真实 HTTP 404，而不是 200 + body code:404。
+
+    信封结构不变（code/message/data），只是状态码和 body.code 都是 404，
+    这样网关、MCP 和前端的 4xx 分支才会正确触发。
+    """
     response = await client.get("/api/documents/424242")
 
-    assert response.status_code == 200
+    assert response.status_code == 404
     assert response.json() == {"code": 404, "message": "Document not found", "data": None}
 
 
@@ -212,12 +216,11 @@ async def test_update_document_bumps_version(client):
     assert updated["doc_id"] == created["doc_id"]
 
 
-async def test_update_missing_document_returns_code_404_in_body(client):
+async def test_update_missing_document_returns_real_404(client):
     response = await client.put("/api/documents/424242", json={"title": "ghost"})
 
-    assert response.status_code == 200
-    assert response.json()["code"] == 404
-    assert response.json()["data"] is None
+    assert response.status_code == 404
+    assert response.json() == {"code": 404, "message": "Document not found", "data": None}
 
 
 async def test_update_document_rejects_invalid_doc_type(client):
@@ -246,12 +249,11 @@ async def test_delete_document_removes_row(client, db_session):
     assert await db_session.scalar(select(func.count(Document.doc_id))) == 0
 
 
-async def test_delete_missing_document_returns_code_404_in_body(client):
+async def test_delete_missing_document_returns_real_404(client):
     response = await client.delete("/api/documents/424242")
 
-    assert response.status_code == 200
-    assert response.json()["code"] == 404
-    assert response.json()["message"] == "Document not found"
+    assert response.status_code == 404
+    assert response.json() == {"code": 404, "message": "Document not found", "data": None}
 
 
 async def test_duplicate_document_is_accepted_twice(client, db_session):

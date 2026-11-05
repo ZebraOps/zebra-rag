@@ -88,10 +88,11 @@ async def test_get_collection_detail(client, db_session):
     assert response.json()["data"]["name"] == "kb-ops"
 
 
-async def test_get_unknown_collection_returns_code_404_in_body(client):
+async def test_get_unknown_collection_returns_real_404(client):
+    """G11 已修：未知 id 返回真实 HTTP 404，信封结构不变。"""
     response = await client.get("/api/collections/424242")
 
-    assert response.status_code == 200
+    assert response.status_code == 404
     assert response.json() == {"code": 404, "message": "Collection not found", "data": None}
 
 
@@ -113,12 +114,11 @@ async def test_update_collection_persists_changes(client, db_session):
     assert refreshed.chunk_size == 256
 
 
-async def test_update_unknown_collection_returns_code_404_in_body(client):
+async def test_update_unknown_collection_returns_real_404(client):
     response = await client.put("/api/collections/424242", json={"chunk_size": 10})
 
-    assert response.status_code == 200
-    assert response.json()["code"] == 404
-    assert response.json()["data"] is None
+    assert response.status_code == 404
+    assert response.json() == {"code": 404, "message": "Collection not found", "data": None}
 
 
 async def test_delete_collection_removes_row(client, db_session):
@@ -133,12 +133,11 @@ async def test_delete_collection_removes_row(client, db_session):
     assert await db_session.scalar(select(func.count(Collection.collection_id))) == 0
 
 
-async def test_delete_unknown_collection_returns_code_404_in_body(client):
+async def test_delete_unknown_collection_returns_real_404(client):
     response = await client.delete("/api/collections/424242")
 
-    assert response.status_code == 200
-    assert response.json()["code"] == 404
-    assert response.json()["message"] == "Collection not found"
+    assert response.status_code == 404
+    assert response.json() == {"code": 404, "message": "Collection not found", "data": None}
 
 
 async def test_delete_collection_silently_orphans_documents(client, db_session):
