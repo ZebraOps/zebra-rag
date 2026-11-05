@@ -148,3 +148,20 @@ async def test_process_document_ignores_preexisting_chunks_of_other_documents(
     assert len(created) == 1
     stored = (await db_session.scalars(select(Chunk).order_by(Chunk.chunk_id))).all()
     assert [chunk.doc_id for chunk in stored] == [other.doc_id, document.doc_id]
+
+
+async def test_blank_document_stores_no_chunks(db_session, offline_rag):
+    """G4 已修：空 / 纯空白内容不产出块，chunks 表里不能出现 content=="" 的行。"""
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(
+        db_session, content="   \n\t ", collection_id=collection.collection_id
+    )
+
+    created = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert created == []
+    assert (await db_session.scalars(select(Chunk))).all() == []
+    # 0 条文本不该白调一次 embedding
+    assert offline_rag.embeddings.calls == []

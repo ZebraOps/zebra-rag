@@ -17,8 +17,16 @@ class TextChunker:
         chunk_overlap: int = None
     ):
         settings = get_settings()
-        self.chunk_size = chunk_size or settings.CHUNK_SIZE
-        self.chunk_overlap = chunk_overlap or settings.CHUNK_OVERLAP
+        # 必须用 is None 判断：0 是合法取值（「不要重叠」「不额外留白」），
+        # 原来的 `chunk_overlap or settings.CHUNK_OVERLAP` 把 0 当成「没传」，
+        # 显式传 chunk_overlap=0 会被静默替换成默认值 50。
+        self.chunk_size = settings.CHUNK_SIZE if chunk_size is None else chunk_size
+        self.chunk_overlap = settings.CHUNK_OVERLAP if chunk_overlap is None else chunk_overlap
+
+        if self.chunk_size < 1:
+            raise ValueError("chunk_size 必须 >= 1")
+        if self.chunk_overlap < 0:
+            raise ValueError("chunk_overlap 不能为负数")
 
     def chunk_text(
         self,
@@ -40,6 +48,12 @@ class TextChunker:
         """
         # 预处理：去除多余空格
         text = re.sub(r'\s+', ' ', text).strip()
+
+        # 空 / 纯空白内容必须产出 0 块。原来的写法会让空串走「短文本」分支，
+        # 返回一个 content=="" 的块，被 process_document 原样写进 chunks 表，
+        # 检索时白占名额、还会把空内容拼进 LLM 上下文。
+        if not text:
+            return []
 
         # 如果文本较短，直接返回
         if len(text) <= self.chunk_size:
@@ -63,8 +77,8 @@ class TextChunker:
                 # 不特判就会多出一块「整块都是重叠」的尾巴，检索时白占名额。
                 end = len(text)
             else:
-                # 向后查找最近的句子结束符（。！？\n）
-                boundary = self._find_sentence_boundary(text, end)
+                # 在当前块内往前找最近的句子结束符（不越过 chunk_size）
+                boundary = self._find_sentence_boundary(text, start, end)
                 if boundary:
                     end = boundary
 
@@ -92,27 +106,36 @@ class TextChunker:
 
         return chunks
 
-    def _find_sentence_boundary(self, text: str, position: int) -> Optional[int]:
+    def _find_sentence_boundary(self, text: str, start: int, end: int) -> Optional[int]:
         """
-        查找句子边界
+        在当前块内查找句子边界
+
+        原实现是从 ``start + chunk_size`` **向后**再找 50 个字符，切点可以落在
+        chunk_size 之外，单块最长能到 chunk_size + 50 —— 配了分块大小却等于没上限。
+        现在只在 ``[start, end)`` 这一段里从后往前找，切点必然 <= chunk_size。
 
         Args:
             text: 文本
-            position: 当前位置
+            start: 块起始位置
+            end: 块的理论结束位置（start + chunk_size）
 
         Returns:
-            边界位置（如果找到）
+            边界位置（含句子结束符）；不采用时返回 None（调用方按 end 硬切）
         """
-        # 向后查找最多50个字符
-        search_range = min(position + 50, len(text))
-        substr = text[position:search_range]
+        window = text[start:end]
+        boundary = None
+        for match in re.finditer(r'[。！？\n]', window):
+            boundary = match.end()
 
-        # 查找句子结束符
-        match = re.search(r'[。！？\n]', substr)
-        if match:
-            return position + match.end()
+        if boundary is None:
+            return None
 
-        return None
+        # 边界落在块的前半段时不采用：一句话很短、后面是很长的无标点文本时，
+        # 会在开头切出大量一两个字的碎块，比硬切更难检索。
+        if boundary < len(window) * 0.5:
+            return None
+
+        return start + boundary
 
     def chunk_markdown(self, markdown_text: str) -> List[dict]:
         """

@@ -106,48 +106,82 @@ def test_chunk_overlap_larger_than_chunk_size_does_not_loop_forever():
     assert "".join(contents) != ""
 
 
-def test_zero_overlap_constructor_argument_is_replaced_by_default():
-    """Documents the CURRENT behaviour.
+def test_explicit_zero_overlap_is_respected():
+    """G2 已修：显式传 chunk_overlap=0 必须生效，不能被默认值 50 顶掉。
 
-    BUG (see report): ``chunk_overlap or settings.CHUNK_OVERLAP`` treats 0 as
-    "not provided", so an explicit ``chunk_overlap=0`` silently becomes the
-    default (50).
+    原实现 ``chunk_overlap or settings.CHUNK_OVERLAP`` 把 0 当成「没传」，
+    「不要重叠」这个合法配置根本无法表达。
     """
     chunker = TextChunker(chunk_size=20, chunk_overlap=0)
 
-    assert chunker.chunk_overlap == 50
+    assert chunker.chunk_overlap == 0
+
+    text = "".join(chr(ord("a") + i % 26) for i in range(50))
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
+
+    assert [len(c) for c in contents] == [20, 20, 10]
+    assert "".join(contents) == text  # 无重叠：直接拼接就是原文
 
 
-def test_sentence_boundary_search_can_exceed_chunk_size():
-    """Documents the CURRENT behaviour.
+def test_explicit_chunk_size_is_respected_when_zero_overlap():
+    """chunk_size 同样不能用 or 判断（0 会被静默替换，负数会死循环）。"""
+    chunker = TextChunker(chunk_size=15)
 
-    BUG (see report): the boundary lookup only searches *forward* (up to 50
-    chars) from ``start + chunk_size``, so a single chunk can be up to
-    chunk_size + 50 characters long.
+    assert chunker.chunk_size == 15
+
+    with pytest.raises(ValueError):
+        TextChunker(chunk_size=0)
+
+
+def test_chunk_never_exceeds_chunk_size():
+    """G3 已修：单块长度必须 <= chunk_size。
+
+    原实现从 ``start + chunk_size`` 往后找句子边界（最多再走 50 字符），
+    这块 23 字符、chunk_size=10 的文本会整段落进一个块里。
     """
     text = "A" * 10 + "B" * 12 + "。"
     chunker = TextChunker(chunk_size=10, chunk_overlap=5)
 
     chunks = chunker.chunk_text(text)
+    contents = [chunk["content"] for chunk in chunks]
 
-    assert len(chunks) == 1
-    assert chunks[0]["content"] == text
-    assert len(chunks[0]["content"]) == 23 > chunker.chunk_size
+    assert len(chunks) == 4
+    assert [len(c) for c in contents] == [10, 10, 10, 8]
+    assert all(len(c) <= chunker.chunk_size for c in contents)
+    assert _reassemble(contents, 5) == text
+    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2, 3]
 
 
-def test_blank_text_yields_one_empty_chunk():
-    """Documents the CURRENT behaviour.
+def test_sentence_boundary_inside_chunk_is_preferred():
+    """句子边界仍然生效，但只在 chunk_size 以内切（不会把块撑长）。"""
+    text = "A" * 18 + "。" + "B" * 40
+    chunker = TextChunker(chunk_size=20, chunk_overlap=0)
 
-    BUG (see report): whitespace-only/empty content produces a single chunk
-    with ``content == ""`` instead of zero chunks.
-    """
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
+
+    assert contents[0] == "A" * 18 + "。"
+    assert len(contents[0]) == 19 <= chunker.chunk_size
+    assert all(len(c) <= chunker.chunk_size for c in contents)
+    assert "".join(contents) == text
+
+
+def test_early_sentence_boundary_does_not_produce_tiny_chunk():
+    """边界落在块的前半段时硬切，避免「短句 + 长无标点文本」切出碎块。"""
+    text = "短。" + "x" * 58
+    chunker = TextChunker(chunk_size=30, chunk_overlap=0)
+
+    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
+
+    assert [len(c) for c in contents] == [30, 30]
+
+
+def test_blank_text_yields_no_chunks():
+    """G4 已修：空 / 纯空白内容返回空列表，不能产出 content=="" 的空块。"""
     chunker = TextChunker(chunk_size=50, chunk_overlap=5)
 
-    chunks = chunker.chunk_text("   \n\t ")
-
-    assert len(chunks) == 1
-    assert chunks[0]["content"] == ""
-    assert chunks[0]["chunk_index"] == 0
+    assert chunker.chunk_text("   \n\t ") == []
+    assert chunker.chunk_text("") == []
+    assert chunker.chunk_text("\n\n\n") == []
 
 
 def test_markdown_sections_are_split_by_heading():

@@ -40,6 +40,11 @@ class RAGPipeline:
             metadata={"doc_id": document.doc_id, "title": document.title}
         )
 
+        # 空内容 / 纯空白内容不产出任何块：既不能把 content=="" 的空块写进库，
+        # 也没必要为 0 条文本白调一次 embedding 接口。
+        if not chunks_data:
+            return []
+
         # 2. 批量嵌入
         texts = [chunk["content"] for chunk in chunks_data]
         embeddings = await get_embedding_service().embed_batch(texts)
