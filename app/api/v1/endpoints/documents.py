@@ -8,7 +8,7 @@ from sqlalchemy import select, func
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
-from app.models import Document
+from app.models import Collection, Document
 from app.core.rag.pipeline import rag_pipeline
 import logging
 
@@ -34,6 +34,13 @@ async def create_document(
     """创建文档"""
     # 从请求状态中获取用户ID
     user_id = request.state.user_id
+
+    # collection_id 是外键，但不做预校验就直接 insert：传错 id 会抛
+    # IntegrityError（ForeignKeyViolationError），用户看到的是 500。
+    # 引用目标不存在属于调用方错误，明确回 404。
+    if data.collection_id is not None:
+        if await db.get(Collection, data.collection_id) is None:
+            return error_response(404, "Collection not found")
 
     # 创建文档对象
     doc = Document(
@@ -148,6 +155,13 @@ async def update_document(
 
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
+
+    # 改成另一个集合时同样要校验存在性，否则 commit 阶段抛 FK 错误变 500
+    new_collection_id = update_data.get("collection_id")
+    if new_collection_id is not None:
+        if await db.get(Collection, new_collection_id) is None:
+            return error_response(404, "Collection not found")
+
     for field, value in update_data.items():
         setattr(doc, field, value)
 

@@ -92,27 +92,45 @@ async def test_create_document_requires_title_and_content(client):
     assert ("body", "doc_type") in missing
 
 
-async def test_create_document_with_unknown_collection_is_unhandled(client, raw_client, db_session):
-    """Documents the CURRENT behaviour.
+async def test_create_document_with_unknown_collection_returns_404(
+    client, raw_client, db_session
+):
+    """G7 已修：未知 collection_id 不再触发 FK IntegrityError（HTTP 500）。
 
-    BUG (see report): ``collection_id`` is never validated against
-    ``collections``; the FK violation surfaces as an unhandled IntegrityError
-    (HTTP 500) instead of a 404/400.
+    原来 POST /api/documents 直接把 data.collection_id 塞进 insert，
+    documents_collection_id_fkey 违反后异常冒到框架层，客户端收到 500，
+    还得自己去猜是「参数写错」还是「服务挂了」。
     """
-    from sqlalchemy import func, select
+    response = await _create_document(client, title="坏引用", collection_id=999_999)
 
-    from app.models import Document
-    from sqlalchemy.exc import IntegrityError
-
-    with pytest.raises(IntegrityError) as exc_info:
-        await _create_document(client, title="坏引用", collection_id=999_999)
-
-    assert "documents_collection_id_fkey" in str(exc_info.value)
-
-    # From an HTTP client that does not re-raise: the API answers 500.
-    response = await _create_document(raw_client, title="坏引用", collection_id=999_999)
-    assert response.status_code == 500
+    assert response.status_code == 404
+    assert response.json() == {
+        "code": 404,
+        "message": "Collection not found",
+        "data": None,
+    }
     assert await db_session.scalar(select(func.count(Document.doc_id))) == 0
+
+    # 不重抛异常的客户端看到的状态码同样是 404，不能是 500
+    raw = await _create_document(raw_client, title="坏引用", collection_id=999_999)
+    assert raw.status_code == 404
+    assert raw.json()["code"] == 404
+
+
+async def test_update_document_with_unknown_collection_returns_404(client, db_session):
+    """PUT 改挂集合时同样要校验，不能留一条 500 路径。"""
+    created = (await _create_document(client)).json()["data"]
+
+    response = await client.put(
+        f"/api/documents/{created['doc_id']}", json={"collection_id": 999_999}
+    )
+
+    assert response.status_code == 404
+    assert response.json()["message"] == "Collection not found"
+
+    stored = await db_session.get(Document, created["doc_id"])
+    await db_session.refresh(stored)
+    assert stored.collection_id is None
 
 
 async def test_get_document_by_id(client):
