@@ -4,11 +4,11 @@
 from typing import Optional
 from fastapi import APIRouter, Depends, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, delete
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
-from app.models import Collection
+from app.models import Chunk, Collection, Document
 from app.schemas import (
     ResponseModel,
     PageResponseModel,
@@ -118,7 +118,13 @@ async def delete_collection(
     collection_id: int,
     db: AsyncSession = Depends(get_async_db)
 ):
-    """删除集合"""
+    """删除集合（级联删除其下的文档与分块）
+
+    原来直接 ``db.delete(collection)``：``Collection.documents`` 关系的默认级联
+    是「把外键置空」，而 ``chunks.collection_id`` 根本不是外键 —— 结果文档变成
+    没有知识库的孤儿，块还指着一个已经不存在的 ID，按集合过滤永远匹配不上。
+    这里在同一个事务里先清块、再清文档、最后删集合，并回传删除统计。
+    """
     query = select(Collection).where(Collection.collection_id == collection_id)
     result = await db.execute(query)
     collection = result.scalar_one_or_none()
@@ -126,7 +132,33 @@ async def delete_collection(
     if not collection:
         return error_response(404, "Collection not found")
 
+    # 1. 先删块：按 collection_id 命中（正常数据），再按 doc_id 兜底
+    #    （历史数据里块和文档的 collection_id 可能已经不一致）
+    chunk_result = await db.execute(
+        delete(Chunk).where(Chunk.collection_id == collection_id)
+    )
+    deleted_chunks = chunk_result.rowcount or 0
+
+    doc_ids = select(Document.doc_id).where(Document.collection_id == collection_id)
+    orphan_result = await db.execute(
+        delete(Chunk).where(Chunk.doc_id.in_(doc_ids))
+    )
+    deleted_chunks += orphan_result.rowcount or 0
+
+    # 2. 删文档（Document.chunks 声明了 delete-orphan，这里已无块可级联）
+    doc_result = await db.execute(
+        delete(Document).where(Document.collection_id == collection_id)
+    )
+    deleted_documents = doc_result.rowcount or 0
+
+    # 3. 最后删集合
     await db.delete(collection)
     await db.commit()
 
-    return ResponseModel(message="Collection deleted successfully")
+    return ResponseModel(
+        message="Collection deleted successfully",
+        data={
+            "deleted_documents": deleted_documents,
+            "deleted_chunks": deleted_chunks,
+        },
+    )

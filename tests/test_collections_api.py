@@ -2,7 +2,7 @@
 import pytest
 from sqlalchemy import func, select
 
-from app.models import Collection
+from app.models import Chunk, Collection, Document
 
 from factories import make_chunk, make_collection, make_document
 
@@ -140,28 +140,85 @@ async def test_delete_unknown_collection_returns_real_404(client):
     assert response.json() == {"code": 404, "message": "Collection not found", "data": None}
 
 
-async def test_delete_collection_silently_orphans_documents(client, db_session):
-    """Documents the CURRENT behaviour.
+async def test_delete_collection_cascades_documents_and_chunks(client, db_session):
+    """G8 已修：删知识库要连文档和块一起删，不能留孤儿文档 + 悬空 collection_id。
 
-    BUG (see report): deleting a non-empty knowledge base does not fail and
-    does not cascade.  SQLAlchemy's default "nullify" behaviour blanks
-    ``documents.collection_id`` while ``chunks.collection_id`` keeps pointing at
-    the deleted collection, so the documents survive with no knowledge base and
-    chunks keep a dangling collection id (collection filters stop matching).
+    原实现直接 ``db.delete(collection)``：SQLAlchemy 默认把
+    ``documents.collection_id`` 置空，而 ``chunks.collection_id`` 不是外键，
+    仍然指向已删 ID —— 文档失去归属，块按集合过滤永远匹配不到。
     """
     collection = await make_collection(db_session, "kb-ops")
     document = await make_document(db_session, collection_id=collection.collection_id)
-    chunk = await make_chunk(db_session, document, "redis timeout")
+    await make_chunk(db_session, document, "redis timeout", chunk_index=0)
+    await make_chunk(db_session, document, "mysql slow query", chunk_index=1)
     collection_id = collection.collection_id
+    doc_id = document.doc_id
 
     response = await client.delete(f"/api/collections/{collection_id}")
 
     assert response.status_code == 200
-    assert response.json()["message"] == "Collection deleted successfully"
+    body = response.json()
+    assert body["message"] == "Collection deleted successfully"
+    # 删除统计要能看见，调用方才知道连带删掉了什么
+    assert body["data"] == {"deleted_documents": 1, "deleted_chunks": 2}
 
     db_session.expire_all()
-    await db_session.refresh(document)
-    await db_session.refresh(chunk)
     assert await db_session.get(Collection, collection_id) is None
-    assert document.collection_id is None  # silently orphaned
-    assert chunk.collection_id == collection_id  # dangling reference
+    assert await db_session.scalar(
+        select(func.count(Document.doc_id)).where(Document.doc_id == doc_id)
+    ) == 0
+    assert await db_session.scalar(select(func.count(Chunk.chunk_id))) == 0
+    # 没有任何块还指着已删的集合 ID
+    assert await db_session.scalar(
+        select(func.count(Chunk.chunk_id)).where(Chunk.collection_id == collection_id)
+    ) == 0
+
+
+async def test_delete_collection_keeps_other_collections_intact(client, db_session):
+    """级联只删当前集合下的数据，别的知识库不受影响。"""
+    keep = await make_collection(db_session, "kb-keep")
+    drop = await make_collection(db_session, "kb-drop")
+    keep_doc = await make_document(
+        db_session, title="保留", collection_id=keep.collection_id
+    )
+    drop_doc = await make_document(
+        db_session, title="删除", collection_id=drop.collection_id
+    )
+    keep_chunk = await make_chunk(db_session, keep_doc, "kafka lag")
+    await make_chunk(db_session, drop_doc, "redis timeout")
+    # 先取出 id：expire_all() 之后再访问属性会触发同步懒加载（async 下直接报 MissingGreenlet）
+    keep_doc_id, keep_chunk_id = keep_doc.doc_id, keep_chunk.chunk_id
+    drop_collection_id = drop.collection_id
+
+    response = await client.delete(f"/api/collections/{drop_collection_id}")
+
+    assert response.json()["data"] == {"deleted_documents": 1, "deleted_chunks": 1}
+    db_session.expire_all()
+    assert await db_session.scalar(select(func.count(Document.doc_id))) == 1
+    assert await db_session.scalar(
+        select(func.count(Document.doc_id)).where(Document.doc_id == keep_doc_id)
+    ) == 1
+    assert await db_session.scalar(
+        select(func.count(Chunk.chunk_id)).where(Chunk.chunk_id == keep_chunk_id)
+    ) == 1
+
+
+async def test_delete_collection_removes_chunk_with_drifted_collection_id(
+    client, db_session
+):
+    """历史数据里块的 collection_id 与文档不一致时也要删，不能留悬空引用。"""
+    collection = await make_collection(db_session, "kb-ops")
+    document = await make_document(db_session, collection_id=collection.collection_id)
+    drifted = await make_chunk(
+        db_session, document, "redis timeout", collection_id=999_999
+    )
+    collection_id, drifted_chunk_id = collection.collection_id, drifted.chunk_id
+
+    response = await client.delete(f"/api/collections/{collection_id}")
+
+    assert response.json()["data"] == {"deleted_documents": 1, "deleted_chunks": 1}
+    db_session.expire_all()
+    assert await db_session.scalar(
+        select(func.count(Chunk.chunk_id)).where(Chunk.chunk_id == drifted_chunk_id)
+    ) == 0
+    assert await db_session.scalar(select(func.count(Document.doc_id))) == 0
