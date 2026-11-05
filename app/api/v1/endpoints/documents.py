@@ -89,28 +89,33 @@ async def list_documents(
     db: AsyncSession = Depends(get_async_db)
 ):
     """获取文档列表（支持过滤）"""
-    # 构建查询
-    query = select(Document)
-
-    # 添加过滤条件
+    # 构建过滤条件（统计与分页共用，避免把 select 对象当 FROM 塞进 count）
+    conditions = []
     if doc_type:
-        query = query.where(Document.doc_type == doc_type)
+        conditions.append(Document.doc_type == doc_type)
     if status:
-        query = query.where(Document.status == status)
+        conditions.append(Document.status == status)
     if severity:
-        query = query.where(Document.severity == severity)
+        conditions.append(Document.severity == severity)
     if collection_id:
-        query = query.where(Document.collection_id == collection_id)
+        conditions.append(Document.collection_id == collection_id)
     if org_id:
-        query = query.where(Document.org_id == org_id)
+        conditions.append(Document.org_id == org_id)
 
     # 统计总数
-    count_query = select(func.count()).select_from(query)
+    # 原写法 select(func.count()).select_from(query) 把 SELECT 当 FROM 用，
+    # SQLAlchemy 发 SADeprecationWarning 且 2.1 会移除；直接以 Document 为 FROM。
+    count_query = select(func.count(Document.doc_id)).where(*conditions)
     total = await db.scalar(count_query)
 
     # 分页
-    query = query.offset((page - 1) * size).limit(size)
-    query = query.order_by(Document.ctime.desc())
+    query = (
+        select(Document)
+        .where(*conditions)
+        .order_by(Document.ctime.desc())
+        .offset((page - 1) * size)
+        .limit(size)
+    )
 
     result = await db.execute(query)
     documents = result.scalars().all()

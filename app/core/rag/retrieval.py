@@ -78,7 +78,20 @@ class RetrievalService:
         result = await db.execute(query)
         chunks = result.scalars().all()
 
-        return chunks
+        # 重复抑制：同一文档里出现完全相同的文本，只保留最相似的那一条。
+        # 历史上被重复入库过的文档会留下成倍的相同块，检索时同一段文本会
+        # 当成多个「出处」塞进上下文、挤掉别的块。不同文档的同文块不合并 ——
+        # 那是两个独立出处，合并会悄悄少掉一个来源。
+        unique_chunks = []
+        seen = set()
+        for chunk in chunks:
+            key = (chunk.doc_id, chunk.content)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_chunks.append(chunk)
+
+        return unique_chunks
 
     async def search_by_document(
         self,

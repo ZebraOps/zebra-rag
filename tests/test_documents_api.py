@@ -1,6 +1,9 @@
 """HTTP tests for /api/documents (create / list / read / update / delete)."""
+import warnings
+
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import SADeprecationWarning
 
 from app.models import Document
 
@@ -205,6 +208,26 @@ async def test_list_documents_paginates(client):
     first_ids = {doc["doc_id"] for doc in page_one.json()["data"]["records"]}
     second_ids = {doc["doc_id"] for doc in page_two.json()["data"]["records"]}
     assert first_ids.isdisjoint(second_ids)
+
+
+async def test_list_documents_raises_no_deprecation_warning(client):
+    """G12 已修：统计不再用 ``select(func.count()).select_from(query)``。
+
+    把 SELECT 当 FROM 用会触发 SADeprecationWarning（SQLAlchemy 2.1 移除），
+    日志里每查一次列表就刷一条，掩盖真正的告警。
+    """
+    await _create_document(client, title="A")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        response = await client.get("/api/documents")
+
+    assert response.status_code == 200
+    assert response.json()["data"]["total"] == 1
+    sad_warnings = [
+        item for item in caught if issubclass(item.category, SADeprecationWarning)
+    ]
+    assert sad_warnings == []
 
 
 async def test_list_documents_rejects_invalid_pagination(client):

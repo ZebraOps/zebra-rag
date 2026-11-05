@@ -148,3 +148,40 @@ async def test_search_with_empty_query_vector_returns_nothing(corpus):
 
     assert await service.search_similar_chunks([], db=corpus.session) == []
 
+
+
+async def test_search_suppresses_duplicate_chunks_of_same_document(corpus):
+    """G12 已修：同一文档里内容完全相同的重复块只返回一条。
+
+    历史数据里被重复 process_document 过的文档会留下成倍的相同块，
+    检索时同一段文本会被当成多个「出处」占满名额。
+    """
+    await make_chunk(corpus.session, corpus.incident, REDIS, chunk_index=2)
+
+    results = await RetrievalService().search_similar_chunks(
+        fake_vector("redis timeout"), db=corpus.session
+    )
+
+    assert [chunk.content for chunk in results].count(REDIS) == 1
+    assert len(results) == 3
+
+
+async def test_search_keeps_same_text_from_different_documents(corpus):
+    """不同文档的同文块是两个独立出处，不能合并掉。"""
+    other = await make_document(
+        corpus.session,
+        title="另一篇 Redis 案例",
+        doc_type="guide",
+        collection_id=corpus.ops.collection_id,
+    )
+    await make_chunk(corpus.session, other, REDIS, chunk_index=0)
+
+    results = await RetrievalService().search_similar_chunks(
+        fake_vector("redis timeout"), db=corpus.session
+    )
+
+    assert [chunk.content for chunk in results].count(REDIS) == 2
+    assert {chunk.doc_id for chunk in results if chunk.content == REDIS} == {
+        corpus.incident.doc_id,
+        other.doc_id,
+    }
