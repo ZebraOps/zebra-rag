@@ -229,6 +229,19 @@ app:
 | GET | `/api/documents?collection_id=` | 文档列表（分页） |
 | POST | `/api/query` | 问答：`{question, collection_ids?, doc_types?, top_k?}` → `{answer, sources, query_id}` |
 
+### 响应与错误约定
+
+- 成功响应统一 `{code, message, data}` 信封；列表为 `{code, message, data: {total, records}}`。
+- 记录不存在返回**真实 HTTP 404**（不再是 200 + body `code:404`），body 仍是同一信封：
+  `{"code": 404, "message": "Document not found", "data": null}`
+- 建/改文档时传入不存在的 `collection_id` 同样 404（`Collection not found`），不再冒 500。
+- 请求体校验失败仍是 FastAPI 默认的 422 `{"detail": [...]}`。
+- `POST /api/query` 的 `top_k`（1..20）会真正下推给向量检索，`sources` 最多 `top_k` 条。
+- `DELETE /api/collections/{id}` 会级联删除该集合下的文档与分块，
+  `data` 回传 `{"deleted_documents": N, "deleted_chunks": M}`。
+- 同一文档重复入库是幂等替换（先删旧块再写新块），不会让块翻倍；
+  检索结果按 `(doc_id, content)` 抑制同文档重复块。
+
 ### 经网关访问
 
 网关 `service_routes` 里有 `/rag → http://<host>:4124, rewrite=/api`，所以外部统一用 `/rag/*`：
@@ -325,9 +338,10 @@ ZebraRAG/
 
 ### 🧠 智能分块
 
-- 句子边界分块（保持语义完整）
+- 句子边界分块（保持语义完整），边界只在块内回看，**单块长度严格 ≤ `chunk_size`**
 - Markdown 专用分块（识别标题、代码块）
-- 可配置分块大小和重叠度
+- 可配置分块大小和重叠度；`chunk_overlap=0` 表示不重叠，原样生效
+- 空 / 纯空白正文不产出任何分块，不会把 `content=""` 的空块写进库
 
 ---
 
