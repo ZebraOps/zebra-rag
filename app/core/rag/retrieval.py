@@ -10,12 +10,29 @@ from app.models import Chunk, Document
 from app.core.config import get_settings
 
 
+class EmbeddingDimensionError(ValueError):
+    """查询向量维度与库里的 embedding 维度不一致
+
+    属于调用方参数错误，不是服务端故障：检索入口抛这个异常，
+    API 层转成 400 + ``{code,message,data}`` 信封，而不是让 pgvector
+    的报错冒成 500。
+    """
+
+    def __init__(self, expected: int, actual: int):
+        self.expected = expected
+        self.actual = actual
+        super().__init__(f"查询向量维度不一致：期望 {expected} 维，实际 {actual} 维")
+
+
 class RetrievalService:
     """向量检索服务"""
 
     def __init__(self):
         settings = get_settings()
         self.top_k = settings.TOP_K
+        # 维度以 chunks.embedding 的列定义（pgvector Vector(1536)）为准：
+        # 不另设一份配置，避免「配置写了 1024、表还是 1536」这种双源漂移。
+        self.embedding_dim = Chunk.__table__.c.embedding.type.dim
 
     async def search_similar_chunks(
         self,
@@ -46,6 +63,12 @@ class RetrievalService:
         # 检索不到东西不是服务端错误，调用方应当拿到空列表走「无命中」分支。
         if not query_embedding:
             return []
+
+        # G16：非空但维度不对的向量以前原样拼进 SQL，pgvector 报
+        # "expected 1536 dimensions, not 2"，异常一路冒到框架层变 500。
+        # 维度不符是调用方给错了向量，抛业务异常由入口转成 400 信封。
+        if len(query_embedding) != self.embedding_dim:
+            raise EmbeddingDimensionError(self.embedding_dim, len(query_embedding))
 
         # 构建查询
         query = select(Chunk)

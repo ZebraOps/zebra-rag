@@ -24,8 +24,8 @@
 
 - 🎯 **运维场景定制** — 故障案例(incident)、SOP(sop)、指南(guide)、最佳实践(best_practice) 四类文档
 - 🔍 **RAG 智能问答** — 向量检索 + LLM 生成，精准定位知识并生成答案
-- 🧩 **智能分块策略** — 句子边界分块 + Markdown 专用分块，**相邻分块按 overlap 共享字符**（此前该配置从未生效）
-- 📥 **创建即入库** — `POST /api/documents` 会当场分块 + 嵌入，`status` 变 `processed`（失败变 `failed` 并记日志）
+- 🧩 **智能分块策略** — 句子边界分块 + Markdown 专用分块，**相邻分块按 overlap 共享字符**（此前该配置从未生效）；入库按文档所属**集合的 `chunk_size`/`chunk_overlap`** 分块，字段为空回退全局配置
+- 📥 **创建即入库** — `POST /api/documents` 会当场分块 + 嵌入，`status` 变 `processed`（失败变 `failed` 并记日志）；`PUT` 改 `content` 会重跑分块（幂等替换），正文没变则不动块
 - 📌 **可回溯出处** — 问答返回的 `sources` 带 `title` / `collection_id`，不只是一个 `doc_id`
 - 🔐 **JWT 认证** — HS256 算法，与 ZebraGateway 无缝集成
 - 📊 **向量存储** — PostgreSQL + pgvector，无需额外向量数据库
@@ -241,6 +241,11 @@ app:
   `data` 回传 `{"deleted_documents": N, "deleted_chunks": M}`。
 - 同一文档重复入库是幂等替换（先删旧块再写新块），不会让块翻倍；
   检索结果按 `(doc_id, content)` 抑制同文档重复块。
+- `PUT /api/documents/{id}` 改了 `content` 会重跑分块 + 嵌入（同样是幂等替换）；
+  嵌入失败时旧块原样保留，响应 `message` 为 `Document updated but re-indexing failed`。
+  只改标题/状态时不触碰分块。
+- 检索向量维度必须与 `chunks.embedding`（1536）一致，否则 `POST /api/query`
+  回 **400** 信封（`{"code":400,"message":"查询向量维度不一致：期望 1536 维，实际 N 维"}`），不再冒 500。
 
 ### 经网关访问
 
@@ -326,7 +331,7 @@ ZebraRAG/
 
 - 知识集合创建与配置
 - 集合级别嵌入模型配置
-- 分块参数设置（chunk_size、overlap）
+- 分块参数设置（chunk_size、overlap）——**入库时按文档所属集合的配置分块**，字段为空回退全局
 - 多租户组织隔离
 
 ### 🔍 RAG 智能问答

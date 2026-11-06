@@ -3,10 +3,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.core.rag.retrieval import RetrievalService
+from app.core.rag.retrieval import EmbeddingDimensionError, RetrievalService
 
 from factories import make_chunk, make_collection, make_document
-from support import cosine_similarity, fake_vector
+from support import VECTOR_DIM, cosine_similarity, fake_vector
 
 pytestmark = pytest.mark.anyio
 
@@ -147,6 +147,33 @@ async def test_search_with_empty_query_vector_returns_nothing(corpus):
     service = RetrievalService()
 
     assert await service.search_similar_chunks([], db=corpus.session) == []
+
+
+@pytest.mark.parametrize("dim", [2, 1, VECTOR_DIM - 1, VECTOR_DIM + 1])
+async def test_search_rejects_vector_with_wrong_dimension(corpus, dim):
+    """G16 已修：维度不对的向量必须是业务错误，不能交给 pgvector 变 500。
+
+    原实现只挡了空数组，``[0.1, 0.2]`` 会拼成 ``'[0.1,0.2]'::vector``，
+    pgvector 抛 "expected 1536 dimensions, not 2"，异常冒到框架层就是 500。
+    """
+    service = RetrievalService()
+
+    with pytest.raises(EmbeddingDimensionError) as excinfo:
+        await service.search_similar_chunks([0.5] * dim, db=corpus.session)
+
+    assert excinfo.value.expected == VECTOR_DIM
+    assert excinfo.value.actual == dim
+    assert f"期望 {VECTOR_DIM} 维" in str(excinfo.value)
+    assert f"实际 {dim} 维" in str(excinfo.value)
+
+
+async def test_search_accepts_exact_dimension_vector(corpus):
+    """维度正确时照常检索（校验不能误伤正常向量）。"""
+    results = await RetrievalService().search_similar_chunks(
+        fake_vector("redis timeout"), db=corpus.session
+    )
+
+    assert len(results) == 3
 
 
 

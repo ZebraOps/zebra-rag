@@ -7,7 +7,7 @@ from sqlalchemy import select
 from app.models import QueryHistory
 
 from factories import make_chunk, make_collection, make_document
-from support import fake_vector
+from support import FakeEmbeddingService, fake_vector
 
 pytestmark = pytest.mark.anyio
 
@@ -217,3 +217,40 @@ async def test_query_stores_one_history_row_per_request(client, corpus, offline_
     ).all()
     assert [row.query_text for row in history] == ["first", "second"]
     assert [row.query_id for row in history] == [1, 2]
+
+
+class _WrongDimensionEmbedding(FakeEmbeddingService):
+    """只把 query 向量做坏：模拟外部客户端喂了 2 维向量。"""
+
+    async def embed_query(self, query):
+        return [0.1, 0.2]
+
+
+async def test_query_with_wrong_embedding_dimension_returns_400(
+    client, raw_client, corpus, monkeypatch
+):
+    """G16 已修：检索向量维度不对必须回 400 信封，不能 500。
+
+    原实现只挡了空数组，2 维向量被拼进 ``::vector`` 后由 pgvector 报错，
+    ``/api/query`` 直接 500（requests 调用方还得靠状态码猜是不是服务挂了）。
+    """
+    from app.core.rag import pipeline as pipeline_module
+
+    monkeypatch.setattr(
+        pipeline_module, "get_embedding_service", lambda: _WrongDimensionEmbedding()
+    )
+    payload = {"question": "redis timeout"}
+
+    response = await client.post("/api/query", json=payload)
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "code": 400,
+        "message": "查询向量维度不一致：期望 1536 维，实际 2 维",
+        "data": None,
+    }
+
+    # 不重抛异常的客户端看到的同样不是 500
+    raw = await raw_client.post("/api/query", json=payload)
+    assert raw.status_code == 400
+    assert raw.json()["code"] == 400
