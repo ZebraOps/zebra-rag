@@ -205,3 +205,90 @@ async def test_blank_document_stores_no_chunks(db_session, offline_rag):
     assert (await db_session.scalars(select(Chunk))).all() == []
     # 0 条文本不该白调一次 embedding
     assert offline_rag.embeddings.calls == []
+
+
+async def test_collection_chunk_config_drives_ingest(db_session, offline_rag):
+    """G13 已修：集合上配的 chunk_size / chunk_overlap 必须真正参与入库分块。
+
+    原实现 process_document 永远用全局 ``get_text_chunker()``（settings 里的
+    500/50），collections 表里的这两个字段存了却完全不生效 —— 两个集合配成
+    50 和 200，入库后块数、块长一模一样。
+    """
+    small = await make_collection(
+        db_session, "kb-small", chunk_size=50, chunk_overlap=10
+    )
+    large = await make_collection(
+        db_session, "kb-large", chunk_size=200, chunk_overlap=0
+    )
+    content = "x" * 400  # 无句末标点，纯按 chunk_size 硬切
+
+    small_doc = await make_document(
+        db_session, title="小分块", content=content, collection_id=small.collection_id
+    )
+    large_doc = await make_document(
+        db_session, title="大分块", content=content, collection_id=large.collection_id
+    )
+
+    small_chunks = await rag_pipeline.process_document(
+        small_doc, collection_id=small.collection_id, db=db_session
+    )
+    large_chunks = await rag_pipeline.process_document(
+        large_doc, collection_id=large.collection_id, db=db_session
+    )
+
+    # 50/10：起点 0、40、80 ... 360 → 10 块（末块 40 字符）
+    assert len(small_chunks) == 10
+    assert [len(chunk.content) for chunk in small_chunks] == [50] * 9 + [40]
+    # 200/0：两块，各 200 字符
+    assert len(large_chunks) == 2
+    assert [len(chunk.content) for chunk in large_chunks] == [200, 200]
+
+    assert _reassemble([c.content for c in small_chunks], 10) == content
+    assert "".join(chunk.content for chunk in large_chunks) == content
+
+    stored_small = (
+        await db_session.scalars(
+            select(Chunk).where(Chunk.doc_id == small_doc.doc_id).order_by(Chunk.chunk_index)
+        )
+    ).all()
+    assert len(stored_small) == 10
+    assert stored_small[0].collection_id == small.collection_id
+
+
+async def test_collection_with_empty_chunk_config_falls_back_to_global(
+    db_session, offline_rag
+):
+    """集合字段为空（NULL）时回退全局配置，不能因为没配就报错或产出怪块。"""
+    collection = await make_collection(
+        db_session, "kb-unset", chunk_size=None, chunk_overlap=None
+    )
+    content = "y" * (CHUNK_SIZE * 2)
+    document = await make_document(
+        db_session, content=content, collection_id=collection.collection_id
+    )
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert [len(chunk.content) for chunk in chunks] == [CHUNK_SIZE, CHUNK_SIZE, 100]
+    assert _reassemble([chunk.content for chunk in chunks], CHUNK_OVERLAP) == content
+
+
+async def test_collection_with_invalid_chunk_size_falls_back_to_global(
+    db_session, offline_rag
+):
+    """脏配置（chunk_size=0）不能把入库卡死在 failed，按全局配置兜底。"""
+    collection = await make_collection(
+        db_session, "kb-dirty", chunk_size=0, chunk_overlap=-5
+    )
+    document = await make_document(
+        db_session, content="z" * (CHUNK_SIZE + 1), collection_id=collection.collection_id
+    )
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    assert len(chunks) == 2
+    assert len(chunks[0].content) == CHUNK_SIZE

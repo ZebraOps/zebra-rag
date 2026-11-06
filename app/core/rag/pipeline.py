@@ -6,9 +6,9 @@ from typing import List, Optional
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Chunk, Document, QueryHistory
+from app.models import Chunk, Collection, Document, QueryHistory
 from app.core.rag.embeddings_tencent import get_embedding_service
-from app.core.rag.chunking import get_text_chunker
+from app.core.rag.chunking import TextChunker, get_text_chunker
 from app.core.rag.retrieval import get_retrieval_service
 from app.core.rag.llm_client import get_llm_client
 from app.core.config import get_settings
@@ -35,7 +35,11 @@ class RAGPipeline:
             分块列表
         """
         # 1. 文本分块
-        chunks_data = get_text_chunker().chunk_text(
+        # G13：集合上配的 chunk_size / chunk_overlap 必须参与入库分块。
+        # 原来永远走 get_text_chunker()（全局 settings），collections 表里那两个
+        # 字段存了等于没存 —— 两个集合配不同大小，产出的块完全一样。
+        chunker = await self._get_chunker(collection_id or document.collection_id, db)
+        chunks_data = chunker.chunk_text(
             document.content,
             metadata={"doc_id": document.doc_id, "title": document.title}
         )
@@ -80,6 +84,47 @@ class RAGPipeline:
             await db.refresh(chunk)
 
         return chunks
+
+    async def _get_chunker(
+        self,
+        collection_id: Optional[int],
+        db: AsyncSession
+    ) -> TextChunker:
+        """按文档所属集合的分块配置构造分块器
+
+        ``collections.chunk_size`` / ``chunk_overlap`` 里为空（NULL）或非法
+        （<=0 / <0）的字段回退到全局配置，逐字段回退：只配了 chunk_size 的集合
+        仍然能继承全局的 overlap。
+
+        Args:
+            collection_id: 集合ID（可为 None）
+            db: 数据库会话
+
+        Returns:
+            TextChunker 实例
+        """
+        if not collection_id:
+            return get_text_chunker()
+
+        collection = await db.get(Collection, collection_id)
+        if collection is None:
+            # 集合被并发删掉 / 传了不存在的 id：按全局配置兜底，不因为配置缺失中断入库
+            return get_text_chunker()
+
+        chunk_size = collection.chunk_size
+        chunk_overlap = collection.chunk_overlap
+
+        # 0 / 负数无法构造合法分块器：chunk_size=0 会死循环，overlap<0 没意义，
+        # 都当成「没配」回退全局，而不是让一条脏配置把整篇文档卡死在 failed。
+        if chunk_size is None or chunk_size < 1:
+            chunk_size = None
+        if chunk_overlap is None or chunk_overlap < 0:
+            chunk_overlap = None
+
+        if chunk_size is None and chunk_overlap is None:
+            return get_text_chunker()
+
+        return TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
     async def query(
         self,
