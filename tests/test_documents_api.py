@@ -5,9 +5,10 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import SADeprecationWarning
 
-from app.models import Document
+from app.models import Chunk, Document
 
 from factories import make_collection, make_document
+from support import FakeEmbeddingService
 
 pytestmark = pytest.mark.anyio
 
@@ -316,3 +317,117 @@ async def test_document_seeded_by_other_test_is_not_visible(client, db_session):
     assert await db_session.scalar(select(func.count(Document.doc_id))) == 0
     response = await client.get("/api/documents")
     assert response.json()["data"]["total"] == 0
+
+
+async def _chunks_of(session, doc_id):
+    return (
+        await session.scalars(
+            select(Chunk).where(Chunk.doc_id == doc_id).order_by(Chunk.chunk_index)
+        )
+    ).all()
+
+
+async def test_update_content_rechunks_document(client, db_session, offline_rag):
+    """G14 已修：PUT 改 content 要重跑分块，块必须跟着新正文变。
+
+    原实现只写 documents.content，chunks 表里仍是旧文本：接口回「更新成功」，
+    检索命中后拼给 LLM 的却是改之前的内容。
+    """
+    collection = await make_collection(db_session, "kb-ops", chunk_size=50, chunk_overlap=0)
+    created = (
+        await _create_document(
+            client,
+            content="redis timeout",
+            collection_id=collection.collection_id,
+        )
+    ).json()["data"]
+    assert [chunk.content for chunk in await _chunks_of(db_session, created["doc_id"])] == [
+        "redis timeout"
+    ]
+
+    response = await client.put(
+        f"/api/documents/{created['doc_id']}", json={"content": "kafka " + "b" * 90}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["message"] == "Success"
+    assert body["data"]["content"] == "kafka " + "b" * 90
+    # 集合 chunk_size=50 → 96 字符切两块；旧内容的块必须已经不在了
+    chunks = await _chunks_of(db_session, created["doc_id"])
+    assert [len(chunk.content) for chunk in chunks] == [50, 46]
+    assert "".join(chunk.content for chunk in chunks) == "kafka " + "b" * 90
+    assert all("redis" not in chunk.content for chunk in chunks)
+    assert [chunk.chunk_index for chunk in chunks] == [0, 1]
+
+
+async def test_update_without_content_change_keeps_chunks(client, db_session, offline_rag):
+    """只改标题/状态的 PUT 不该动块（也不该白跑一遍 embedding）。"""
+    collection = await make_collection(db_session, "kb-ops")
+    created = (
+        await _create_document(client, collection_id=collection.collection_id)
+    ).json()["data"]
+    before = [(chunk.chunk_id, chunk.content) for chunk in await _chunks_of(db_session, created["doc_id"])]
+    assert before
+
+    response = await client.put(
+        f"/api/documents/{created['doc_id']}",
+        json={"title": "新标题", "content": created["content"]},
+    )
+
+    assert response.status_code == 200
+    after = [(chunk.chunk_id, chunk.content) for chunk in await _chunks_of(db_session, created["doc_id"])]
+    assert after == before
+    # 只有创建时那一次 embedding 调用
+    assert len(offline_rag.embeddings.calls) == 1
+
+
+async def test_update_content_to_empty_string_clears_chunks(client, db_session, offline_rag):
+    """正文被清空时旧块必须一起清掉，否则已删内容还能被检索到。"""
+    collection = await make_collection(db_session, "kb-ops")
+    created = (
+        await _create_document(client, collection_id=collection.collection_id)
+    ).json()["data"]
+    assert len(await _chunks_of(db_session, created["doc_id"])) == 1
+
+    response = await client.put(
+        f"/api/documents/{created['doc_id']}", json={"content": ""}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["content"] == ""
+    assert await _chunks_of(db_session, created["doc_id"]) == []
+
+
+async def test_update_content_keeps_old_chunks_when_embedding_fails(
+    client, db_session, offline_rag, monkeypatch
+):
+    """嵌入失败时旧块必须原样保留：一次失败的重建不能把知识库清空。"""
+
+    class _BrokenEmbedding(FakeEmbeddingService):
+        async def embed_batch(self, texts, batch_size=None):
+            raise RuntimeError("embedding service down")
+
+    from app.core.rag import pipeline as pipeline_module
+
+    collection = await make_collection(db_session, "kb-ops")
+    created = (
+        await _create_document(client, collection_id=collection.collection_id)
+    ).json()["data"]
+    before = [(chunk.chunk_id, chunk.content) for chunk in await _chunks_of(db_session, created["doc_id"])]
+    assert before
+
+    monkeypatch.setattr(
+        pipeline_module, "get_embedding_service", lambda: _BrokenEmbedding()
+    )
+    response = await client.put(
+        f"/api/documents/{created['doc_id']}", json={"content": "kafka consumer lag"}
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["message"] == "Document updated but re-indexing failed"
+    assert body["data"]["content"] == "kafka consumer lag"
+    # 旧块还在（内容过期但可检索），没有变成空表
+    after = [(chunk.chunk_id, chunk.content) for chunk in await _chunks_of(db_session, created["doc_id"])]
+    assert after == before

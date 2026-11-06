@@ -161,6 +161,12 @@ async def update_document(
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
 
+    # 正文是否真的变了（G14）。content 没变就完全不动块 —— 只改标题/标签的
+    # PUT 不该白白重跑一遍 embedding。
+    content_changed = (
+        "content" in update_data and update_data["content"] != doc.content
+    )
+
     # 改成另一个集合时同样要校验存在性，否则 commit 阶段抛 FK 错误变 500
     new_collection_id = update_data.get("collection_id")
     if new_collection_id is not None:
@@ -175,6 +181,27 @@ async def update_document(
 
     await db.commit()
     await db.refresh(doc)
+
+    # G14：content 变了必须重跑分块 + 嵌入。原来只改 documents.content，
+    # chunks 表里还是改之前的旧正文，检索命中后拼进 LLM 上下文的是过期内容。
+    # 复用 process_document 的幂等替换（先嵌入、再删旧块、再写新块）：
+    # 嵌入失败时旧块原样保留，不会出现「改个正文把一篇文档的块删空」。
+    if content_changed and doc.collection_id:
+        try:
+            await rag_pipeline.process_document(
+                doc, collection_id=doc.collection_id, db=db
+            )
+        except Exception as exc:                          # noqa: BLE001
+            logger.error("文档 %s 内容变更后重新分块失败: %s", doc.doc_id, exc)
+            # 兜住「旧块已删、新块没写进去」的中间态（例如 commit 阶段失败）：回滚后
+            # 旧块继续可检索。rollback 会让本会话里所有对象过期，重新取一次再序列化，
+            # 否则 model_validate 触发 async 懒加载报 MissingGreenlet。
+            await db.rollback()
+            fresh = await db.get(Document, doc_id)
+            return ResponseModel(
+                message="Document updated but re-indexing failed",
+                data=DocumentResponse.model_validate(fresh) if fresh else None,
+            )
 
     return ResponseModel(data=DocumentResponse.model_validate(doc))
 
