@@ -28,3 +28,6 @@ httpx==0.28.1
 # 工具库
 numpy==1.26.4
 python-dotenv==1.0.1
+# 文档上传解析（PDF / Word）与 multipart 支持
+pypdf
+python-docx
