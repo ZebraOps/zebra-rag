@@ -2,11 +2,12 @@
 集合管理API端点
 """
 from typing import Optional
-from fastapi import APIRouter, Depends, Request, Query
+from fastapi import HTTPException, APIRouter, Depends, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete
 
 from app.api.v1.responses import error_response
+from app.api.v1.scope import collection_scope, ensure_collection_allowed, ensure_any_allowed
 from app.db.session import get_async_db
 from app.models import Chunk, Collection, Document
 from app.schemas import (
@@ -28,6 +29,10 @@ async def create_collection(
     db: AsyncSession = Depends(get_async_db)
 ):
     """创建知识集合"""
+    # 只能由不限集合的账号新建：否则建出来的集合不在任何授权里，创建者自己也看不见
+    restrict, _ = collection_scope(request)
+    if restrict:
+        raise HTTPException(status_code=403, detail="无权新建知识库集合（该账号仅被分配到部分集合）")
     user_id = request.state.user_id
 
     collection = Collection(
@@ -48,19 +53,30 @@ async def create_collection(
 
 @router.get("", response_model=PageResponseModel[CollectionResponse])
 async def list_collections(
+    request: Request,
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_async_db)
 ):
     """获取集合列表"""
-    # 统计总数
-    count_query = select(func.count(Collection.collection_id))
+    # 集合级作用域：受限账号只看得到被分配的集合；一个都没有则直接 403（不是回空列表）
+    ensure_any_allowed(request)
+    restrict, allowed = collection_scope(request)
+
+    conditions = []
+    if restrict:
+        conditions.append(Collection.collection_id.in_(allowed))
+
+    count_query = select(func.count(Collection.collection_id)).where(*conditions)
     total = await db.scalar(count_query)
 
-    # 分页查询
-    query = select(Collection).offset((page - 1) * size).limit(size)
-    query = query.order_by(Collection.ctime.desc())
-
+    query = (
+        select(Collection)
+        .where(*conditions)
+        .order_by(Collection.ctime.desc())
+        .offset((page - 1) * size)
+        .limit(size)
+    )
     result = await db.execute(query)
     collections = result.scalars().all()
 
@@ -75,9 +91,12 @@ async def list_collections(
 @router.get("/{collection_id}", response_model=ResponseModel[CollectionResponse])
 async def get_collection(
     collection_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """获取集合详情"""
+    # 集合级作用域：不属于自己的集合一律 403
+    ensure_collection_allowed(request, collection_id)
     query = select(Collection).where(Collection.collection_id == collection_id)
     result = await db.execute(query)
     collection = result.scalar_one_or_none()
@@ -92,9 +111,12 @@ async def get_collection(
 async def update_collection(
     collection_id: int,
     data: CollectionUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """更新集合配置"""
+    # 集合级作用域：不属于自己的集合一律 403
+    ensure_collection_allowed(request, collection_id)
     query = select(Collection).where(Collection.collection_id == collection_id)
     result = await db.execute(query)
     collection = result.scalar_one_or_none()
@@ -116,6 +138,7 @@ async def update_collection(
 @router.delete("/{collection_id}", response_model=ResponseModel)
 async def delete_collection(
     collection_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """删除集合（级联删除其下的文档与分块）
@@ -125,6 +148,8 @@ async def delete_collection(
     没有知识库的孤儿，块还指着一个已经不存在的 ID，按集合过滤永远匹配不上。
     这里在同一个事务里先清块、再清文档、最后删集合，并回传删除统计。
     """
+    # 集合级作用域：不属于自己的集合一律 403
+    ensure_collection_allowed(request, collection_id)
     query = select(Collection).where(Collection.collection_id == collection_id)
     result = await db.execute(query)
     collection = result.scalar_one_or_none()

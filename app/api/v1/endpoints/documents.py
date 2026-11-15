@@ -2,13 +2,14 @@
 文档管理API端点
 """
 from typing import List, Optional
-from fastapi import APIRouter, Depends, Request, Query
+from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
 from app.models import Collection, Document
+from app.api.v1.scope import collection_scope, ensure_collection_allowed, ensure_any_allowed
 from app.core.rag.pipeline import rag_pipeline
 import logging
 
@@ -32,6 +33,8 @@ async def create_document(
     db: AsyncSession = Depends(get_async_db)
 ):
     """创建文档"""
+    # 集合级作用域：只能往自己被分配的集合里写；未指定集合时，受限账号一律不许建
+    ensure_collection_allowed(request, data.collection_id)
     # 从请求状态中获取用户ID
     user_id = request.state.user_id
 
@@ -102,6 +105,16 @@ async def list_documents(
     if org_id:
         conditions.append(Document.org_id == org_id)
 
+    # 集合级作用域：受限账号只能看到被分配集合里的文档，
+    # 未归属任何集合（collection_id 为空）的文档对受限账号不可见。
+    ensure_any_allowed(request)
+    restrict, allowed = collection_scope(request)
+    if restrict:
+        if collection_id is not None and collection_id not in allowed:
+            raise HTTPException(status_code=403, detail="无权访问该知识库集合（当前账号未被分配该集合）")
+        if collection_id is None:
+            conditions.append(Document.collection_id.in_(allowed))
+
     # 统计总数
     # 原写法 select(func.count()).select_from(query) 把 SELECT 当 FROM 用，
     # SQLAlchemy 发 SADeprecationWarning 且 2.1 会移除；直接以 Document 为 FROM。
@@ -131,15 +144,19 @@ async def list_documents(
 @router.get("/{doc_id}", response_model=ResponseModel[DocumentResponse])
 async def get_document(
     doc_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """获取文档详情"""
+    # 集合级作用域：文档所属集合不在授权范围内一律 403
+    #（先查文档再判，因为要先知道它属于哪个集合）
     query = select(Document).where(Document.doc_id == doc_id)
     result = await db.execute(query)
     doc = result.scalar_one_or_none()
 
     if not doc:
         return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
 
     return ResponseModel(data=DocumentResponse.model_validate(doc))
 
@@ -148,15 +165,19 @@ async def get_document(
 async def update_document(
     doc_id: int,
     data: DocumentUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """更新文档"""
+    # 集合级作用域：文档所属集合不在授权范围内一律 403
+    #（先查文档再判，因为要先知道它属于哪个集合）
     query = select(Document).where(Document.doc_id == doc_id)
     result = await db.execute(query)
     doc = result.scalar_one_or_none()
 
     if not doc:
         return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
 
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
@@ -209,6 +230,7 @@ async def update_document(
 @router.delete("/{doc_id}", response_model=ResponseModel)
 async def delete_document(
     doc_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_async_db)
 ):
     """删除文档"""
@@ -218,6 +240,7 @@ async def delete_document(
 
     if not doc:
         return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
 
     await db.delete(doc)
     await db.commit()

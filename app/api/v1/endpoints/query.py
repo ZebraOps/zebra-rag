@@ -1,12 +1,13 @@
 """
 RAG查询API端点
 """
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
 from app.schemas import ResponseModel, QueryRequest, QueryResponse
+from app.api.v1.scope import collection_scope
 from app.core.rag.pipeline import rag_pipeline
 from app.core.rag.retrieval import EmbeddingDimensionError
 
@@ -29,6 +30,21 @@ async def rag_query(
     4. LLM生成答案
     5. 保存查询历史
     """
+    # 集合级作用域：检索只能落在自己被分配的集合里。
+    # 请求指定的 collection_ids 与授权取交集；交集为空就直接 403，
+    # 不能静默返回空答案——那会让人以为「知识库里没有相关内容」。
+    restrict, allowed = collection_scope(request)
+    effective_collections = data.collection_ids
+    if restrict:
+        if not allowed:
+            raise HTTPException(status_code=403, detail="当前账号未被分配任何知识库集合")
+        if data.collection_ids:
+            effective_collections = [c for c in data.collection_ids if c in allowed]
+            if not effective_collections:
+                raise HTTPException(status_code=403, detail="无权检索所选知识库集合")
+        else:
+            effective_collections = allowed
+
     # 获取用户ID
     user_id = request.state.user_id
 
@@ -38,7 +54,7 @@ async def rag_query(
     try:
         result = await rag_pipeline.query(
             question=data.question,
-            collection_ids=data.collection_ids,
+            collection_ids=effective_collections,
             doc_types=data.doc_types,
             user_id=int(user_id) if user_id else None,
             top_k=data.top_k,
