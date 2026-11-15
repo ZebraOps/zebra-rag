@@ -101,6 +101,9 @@ class QueryRequest(BaseModel):
     collection_ids: Optional[List[int]] = None
     doc_types: Optional[List[str]] = None
     top_k: int = Field(10, ge=1, le=20)
+    # 相似度下限覆盖：不传就用服务端配置（MIN_SCORE）。
+    # 留这个口子是给「调阈值」和评测用的 —— 同一套问题跑 0 / 0.45 / 0.55 才能看出差多少。
+    min_score: Optional[float] = Field(None, ge=0.0, le=1.0)
 
 
 class QueryResponse(BaseModel):
@@ -108,4 +111,7 @@ class QueryResponse(BaseModel):
 
     answer: str
     sources: List[dict]
+    # 拒答：所有片段都低于阈值，没调模型。前端要显示成提示而不是普通答案
+    refused: bool = False
+    best_score: Optional[float] = None
     query_id: int

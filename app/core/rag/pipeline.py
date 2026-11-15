@@ -2,6 +2,7 @@
 RAG管道编排
 整合嵌入、检索、LLM生成
 """
+import hashlib
 from typing import List, Optional
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -133,6 +134,7 @@ class RAGPipeline:
         doc_types: Optional[List[str]] = None,
         user_id: Optional[int] = None,
         top_k: Optional[int] = None,
+        min_score: Optional[float] = None,
         db: AsyncSession = None
     ) -> dict:
         """
@@ -173,16 +175,57 @@ class RAGPipeline:
             top_k=top_k,
             db=db
         )
-        chunks = [c for c, _ in hits]
         score_by_chunk = {c.chunk_id: max(0.0, 1.0 - dist) for c, dist in hits}
 
-        # 3. 上下文组装
-        context = self._assemble_context(chunks)
+        # 2.5 阈值过滤 + 内容去重
+        # 没有阈值时，「今天天气怎么样」也会拿到 0.37 的片段被当成资料硬答 ——
+        # 假引用比不回答更坏（SRE 照着幻觉步骤操作会出事）。
+        # 实测 v4 embedding：相关问题 0.55~0.60，无关问题 0.14~0.37，默认阈值取 0.45。
+        # 调用方可覆盖（评测/调参用）；不传就用服务端配置
+        if min_score is None:
+            min_score = float(getattr(settings, "MIN_SCORE", 0.45) or 0.0)
+        kept: List[tuple] = []
+        seen_hashes: set[str] = set()
+        for c, dist in hits:
+            sc = max(0.0, 1.0 - dist)
+            if sc < min_score:
+                continue
+            # 同一份 SOP 的 v1/v2/v3 内容几乎一样：不去重就有 3 个名额被同一段占掉
+            h = hashlib.md5(c.content.strip().encode("utf-8")).hexdigest()
+            if h in seen_hashes:
+                continue
+            seen_hashes.add(h)
+            kept.append((c, sc))
 
-        # 批量取来源文档标题（只查命中的这几篇），让「出处」能点回去
-        # sources 与检索结果保持一致（最多 top_k 条），不再写死 3 条：
-        # top_k=1 时只该给 1 条出处，top_k=5 时不该被砍到 3 条。
-        source_chunks = chunks[:top_k]
+        if not kept:
+            best = max(score_by_chunk.values(), default=0.0)
+            answer = (
+                f"知识库里没有找到与「{question}」相关的内容。"
+                f"最相关片段的相似度只有 {best:.0%}（阈值 {min_score:.0%}）。"
+                "为避免给出不可靠的操作步骤，这里不生成答案：请补充相关文档，或换一种问法。"
+            )
+            history = QueryHistory(
+                user_id=user_id,
+                query_text=question,
+                answer_text=answer,
+                source_docs=[]
+            )
+            db.add(history)
+            await db.commit()
+            await db.refresh(history)
+            return {
+                "answer": answer,
+                "sources": [],
+                "refused": True,
+                "best_score": round(best, 4),
+                "query_id": history.query_id
+            }
+
+        chunks = [c for c, _ in kept]
+
+        # 3. 先取标题，再把「《标题》+ 编号」一起给模型 ——
+        # 它才能写出「重启前先确认没有执行中的任务 [1]」这种能对上出处的句子
+        source_chunks = chunks[:top_k]   # 已按阈值过滤、已去重
         doc_ids = {c.doc_id for c in source_chunks}
         doc_titles: dict[int, str] = {}
         if doc_ids:
@@ -190,6 +233,9 @@ class RAGPipeline:
                 select(Document.doc_id, Document.title).where(Document.doc_id.in_(doc_ids))
             )
             doc_titles = {row[0]: row[1] for row in rows.fetchall()}
+
+        # 3.1 上下文组装（编号与 sources 顺序一致，答案里的 [1][2] 才点得回去）
+        context = self._assemble_context(chunks, doc_titles)
 
         # 4. 调用LLM生成答案
         answer = await get_llm_client().generate_answer(question, context)
@@ -220,10 +266,11 @@ class RAGPipeline:
                 }
                 for chunk in source_chunks
             ],
+            "refused": False,
             "query_id": query_history.query_id
         }
 
-    def _assemble_context(self, chunks: List[Chunk]) -> str:
+    def _assemble_context(self, chunks: List[Chunk], titles: dict[int, str] | None = None) -> str:
         """
         组装上下文文本
 
@@ -234,9 +281,11 @@ class RAGPipeline:
             组装后的上下文
         """
         context_parts = []
+        titles = titles or {}
 
         for i, chunk in enumerate(chunks):
-            context_parts.append(f"[文档{i + 1}]\n{chunk.content}\n")
+            title = titles.get(chunk.doc_id) or f"文档 {chunk.doc_id}"
+            context_parts.append(f"[{i + 1}] 《{title}》\n{chunk.content}\n")
 
         return "\n".join(context_parts)
 

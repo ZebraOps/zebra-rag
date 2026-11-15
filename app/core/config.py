@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     LLM_API_ENDPOINT: str = Field(default="https://api.lkeap.cloud.tencent.com/coding/anthropic")
     LLM_MODEL: str = Field(default="glm-5")
     EMBEDDING_MODEL: str = Field(default="glm-5")
+    # 与 chunks.embedding 的 vector(N) 必须一致；百炼 text-embedding-v4 支持 2048/1536/1024/768…
+    EMBEDDING_DIM: int = Field(default=1536)
+    # 相似度下限：低于它的片段不进上下文；全部低于它就直接拒答，不调模型
+    MIN_SCORE: float = Field(default=0.45)
 
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)

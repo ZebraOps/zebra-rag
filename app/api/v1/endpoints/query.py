@@ -58,6 +58,7 @@ async def rag_query(
             doc_types=data.doc_types,
             user_id=int(user_id) if user_id else None,
             top_k=data.top_k,
+            min_score=data.min_score,
             db=db
         )
     except EmbeddingDimensionError as exc:
@@ -67,6 +68,9 @@ async def rag_query(
         data=QueryResponse(
             answer=result["answer"],
             sources=result["sources"],
+            # 拒答要能被识别：前端显示成「没有相关资料」提示，MCP/小马也不该把它当答案转述
+            refused=bool(result.get("refused")),
+            best_score=result.get("best_score"),
             query_id=result["query_id"]
         )
     )

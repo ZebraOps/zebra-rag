@@ -21,6 +21,8 @@ class TencentEmbeddingService:
         self.api_base = settings.OPENAI_API_BASE
         self.model = settings.EMBEDDING_MODEL
         self.batch_size = settings.EMBEDDING_BATCH_SIZE
+        # 维度必须和库里的 vector(N) 一致：百炼 v4 默认 1024，不传 dimensions 就写不进 1536 的列
+        self.dim = getattr(settings, "EMBEDDING_DIM", 0) or 0
 
     async def embed_text(self, text: str) -> List[float]:
         """
@@ -66,7 +68,8 @@ class TencentEmbeddingService:
                         },
                         json={
                             "model": self.model,
-                            "input": batch
+                            "input": batch,
+                            **({"dimensions": self.dim} if self.dim else {})
                         }
                     )
 
@@ -77,8 +80,11 @@ class TencentEmbeddingService:
                         logger.info(f"✅ 嵌入成功: 批次 {i//batch_size + 1}, 数量 {len(batch)}")
                     else:
                         logger.error(f"❌ 嵌入失败: {response.status_code} - {response.text}")
-                        # 返回空向量作为fallback
-                        all_embeddings.extend([[0.0] * 1536 for _ in batch])
+                        # 以前这里塞零向量兜底：检索永远召回不到，但不报错，
+                        # 表现成「文档录进去了搜不到」，是最难查的一类假象。直接抛。
+                        raise RuntimeError(
+                            f"嵌入接口失败 {response.status_code}: {response.text[:200]}"
+                        )
 
                     # 避免API限流
                     if i + batch_size < len(texts):
