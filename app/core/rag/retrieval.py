@@ -95,7 +95,9 @@ class RetrievalService:
                 return []
             query = query.where(Chunk.doc_id.in_(doc_ids))
 
-        query = query.order_by(distance).limit(top_k)
+        # 排序必须带确定性二次键：同分（同一份 SOP 的多个版本）时 PostgreSQL 返回顺序不稳定，
+        # 同一个问题两次可能拿到不同排名，评测数字就会来回跳（实测同一个用例 MRR 在 1.0 / 0.938 之间漂）
+        query = query.order_by(distance, Chunk.chunk_id).limit(top_k)
         result = await db.execute(query)
         rows = result.all()
 
