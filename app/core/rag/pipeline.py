@@ -165,13 +165,16 @@ class RAGPipeline:
         query_embedding = await get_embedding_service().embed_query(question)
 
         # 2. 向量检索
-        chunks = await get_retrieval_service().search_similar_chunks(
+        # 带分数的检索：出处要能显示「有多像」，否则调 top_k 只能凭感觉
+        hits = await get_retrieval_service().search_with_scores(
             query_embedding,
             collection_ids=collection_ids,
             doc_types=doc_types,
             top_k=top_k,
             db=db
         )
+        chunks = [c for c, _ in hits]
+        score_by_chunk = {c.chunk_id: max(0.0, 1.0 - dist) for c, dist in hits}
 
         # 3. 上下文组装
         context = self._assemble_context(chunks)
@@ -213,6 +216,7 @@ class RAGPipeline:
                     "collection_id": chunk.collection_id,
                     "content": chunk.content[:200] + "...",
                     "chunk_index": chunk.chunk_index,
+                    "score": round(score_by_chunk.get(chunk.chunk_id, 0.0), 4),
                 }
                 for chunk in source_chunks
             ],

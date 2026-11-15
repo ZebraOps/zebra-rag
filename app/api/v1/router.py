@@ -3,7 +3,7 @@ API路由注册
 """
 from fastapi import APIRouter
 
-from app.api.v1.endpoints import documents, collections, query, meta, upload, chunks
+from app.api.v1.endpoints import documents, collections, query, meta, upload, chunks, debug_search
 
 api_router = APIRouter()
 
@@ -17,3 +17,5 @@ api_router.include_router(query.router, prefix="/query", tags=["query"])
 api_router.include_router(meta.router, tags=["meta"])
 # 切片预览 / ZIP 批量导入（P3）
 api_router.include_router(chunks.router, tags=["chunks"])
+# 召回调试：只检索不生成（调 top_k / 看相似度）
+api_router.include_router(debug_search.router, tags=["debug"])
