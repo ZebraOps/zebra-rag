@@ -4,7 +4,7 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
@@ -82,6 +82,7 @@ async def create_document(
 @router.get("", response_model=PageResponseModel[DocumentResponse])
 async def list_documents(
     request: Request,
+    q: Optional[str] = Query(None, description="关键字：标题或正文包含"),
     doc_type: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     severity: Optional[str] = Query(None),
@@ -94,6 +95,11 @@ async def list_documents(
     """获取文档列表（支持过滤）"""
     # 构建过滤条件（统计与分页共用，避免把 select 对象当 FROM 塞进 count）
     conditions = []
+    if q:
+        # 关键字搜索：标题或正文包含即可。
+        # 数据量大到几千条时应该换 pg_trgm + GIN 索引，现在 ILIKE 够用。
+        kw = f"%{q.strip()}%"
+        conditions.append(or_(Document.title.ilike(kw), Document.content.ilike(kw)))
     if doc_type:
         conditions.append(Document.doc_type == doc_type)
     if status:
@@ -169,6 +175,8 @@ async def update_document(
     db: AsyncSession = Depends(get_async_db)
 ):
     """更新文档"""
+
+    # 归档必须真的让它检索不到：RAG 的检索只看 chunks，不看 documents.status，
     # 集合级作用域：文档所属集合不在授权范围内一律 403
     #（先查文档再判，因为要先知道它属于哪个集合）
     query = select(Document).where(Document.doc_id == doc_id)
@@ -181,6 +189,13 @@ async def update_document(
 
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
+
+    # 归档必须真的让它检索不到：检索只看 chunks，不看 documents.status。
+    # 所以归档 = 删掉它的切片（内容还在，恢复发布时可以重新 process）。
+    if update_data.get("status") == "archived":
+        from sqlalchemy import delete as sa_delete
+        from app.models import Chunk
+        await db.execute(sa_delete(Chunk).where(Chunk.doc_id == doc_id))
 
     # 正文是否真的变了（G14）。content 没变就完全不动块 —— 只改标题/标签的
     # PUT 不该白白重跑一遍 embedding。
@@ -246,3 +261,38 @@ async def delete_document(
     await db.commit()
 
     return ResponseModel(message="Document deleted successfully")
+
+
+@router.post("/{doc_id}/process", response_model=ResponseModel[dict])
+async def process_document(
+    doc_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """把文档重新切片并生成向量。发布时调用它，才是「发布即可检索」。
+
+    幂等性：会把该文档已有的 chunk 删掉再重建（同一份内容重复处理不会翻倍）。
+    """
+    query = select(Document).where(Document.doc_id == doc_id)
+    doc = (await db.execute(query)).scalar_one_or_none()
+    if not doc:
+        return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
+
+    from sqlalchemy import delete as sa_delete
+    from app.models import Chunk
+    from app.core.rag.pipeline import rag_pipeline
+
+    await db.execute(sa_delete(Chunk).where(Chunk.doc_id == doc_id))
+    await db.commit()
+
+    try:
+        chunks = await rag_pipeline.process_document(doc, doc.collection_id, db)
+    except Exception as exc:
+        doc.status = "draft"
+        await db.commit()
+        return error_response(502, f"切片入库失败：{exc}")
+
+    doc.status = "processed"
+    await db.commit()
+    return ResponseModel(data={"doc_id": doc_id, "chunks": len(chunks)}, message=f"已重建 {len(chunks)} 个切片")
