@@ -1,21 +1,48 @@
-"""Unit tests for app.core.rag.chunking.TextChunker (no DB, no network)."""
+"""结构分块器的单元测试（不碰 DB / 网络）。
+
+断言的契约（2026-11 重构为 StructureChunker 之后）：
+
+1. 空 / 纯空白正文 → 0 块；
+2. 每块长度 ≤ chunk_size（《标题路径》前缀也吃预算）；
+3. 顺序与 chunk_index 一致，**不丢字**（允许不超过 chunk_overlap 的重复）；
+4. 有标题时 metadata 带 heading_path / heading；没有标题**不塞空键**；
+5. 代码块、表格整块不拆；
+6. 只有标题、没有正文的父标题小节不产块。
+
+历史包袱：2026-11 之前的断言全是「按固定窗口切」的几何断言（起点 0/40/80、
+长度必须恰好 [50,50,40]），换结构分块后这些数字不再成立，且它们本来也没守住
+任何业务不变量。现在断言的是「不丢字 / 不超长 / 结构不破」。
+"""
 import pytest
 
 from app.core.rag.chunking import TextChunker
 
 
-def _reassemble(contents, overlap):
-    """按 overlap 把分块拼回原文（G1 修好后分块之间会共享字符）。"""
+def _merge(contents, max_overlap):
+    """按「不超过 max_overlap 的真实重合」把分块拼回原文。
+
+    必须给上限：语料重复度高时（"超时"×50），无限定重合会匹配到一段假的长重合，
+    把正文吞掉一大截（实测吞掉 196 字）。
+    """
     out = contents[0]
     for content in contents[1:]:
-        out += content[overlap:]
+        k = min(len(out), len(content), max_overlap)
+        while k > 0 and not out.endswith(content[:k]):
+            k -= 1
+        out += content[k:]
     return out
 
 
-def test_short_text_returns_exactly_one_chunk():
-    chunker = TextChunker(chunk_size=100, chunk_overlap=10)
+def test_blank_text_yields_no_chunks():
+    assert TextChunker(chunk_size=50, chunk_overlap=5).chunk_text("   \n\t ") == []
+    assert TextChunker().chunk_text("") == []
+    assert TextChunker().chunk_text("\n\n\n") == []
 
-    chunks = chunker.chunk_text("MySQL 主从延迟排查", metadata={"doc_id": 7})
+
+def test_short_text_returns_exactly_one_chunk():
+    chunks = TextChunker(chunk_size=100, chunk_overlap=10).chunk_text(
+        "MySQL 主从延迟排查", metadata={"doc_id": 7}
+    )
 
     assert len(chunks) == 1
     assert chunks[0] == {
@@ -26,188 +53,166 @@ def test_short_text_returns_exactly_one_chunk():
 
 
 def test_short_text_without_metadata_gets_empty_dict():
-    chunker = TextChunker(chunk_size=100, chunk_overlap=10)
-
-    chunks = chunker.chunk_text("redis timeout")
+    chunks = TextChunker(chunk_size=100, chunk_overlap=10).chunk_text("redis timeout")
 
     assert len(chunks) == 1
     assert chunks[0]["metadata"] == {}
 
 
-def test_whitespace_is_normalised_before_chunking():
-    chunker = TextChunker(chunk_size=100, chunk_overlap=10)
+def test_paragraph_breaks_are_preserved():
+    """空行是结构信息，不能拍平：拍平之后「步骤」和「注意」会粘成一坨。"""
+    chunks = TextChunker(chunk_size=500, chunk_overlap=0).chunk_text(
+        "第一段\n\n第二段"
+    )
 
-    chunks = chunker.chunk_text("kafka   consumer\n\nlag\ttoo  high")
+    assert len(chunks) == 1
+    assert "第一段" in chunks[0]["content"] and "第二段" in chunks[0]["content"]
+    assert "\n\n" in chunks[0]["content"]
 
-    assert chunks[0]["content"] == "kafka consumer lag too high"
+
+def test_chunk_never_exceeds_chunk_size():
+    """G3 的原始意图仍然守：单块长度必须 ≤ chunk_size（前缀也吃预算）。"""
+    text = "A" * (500 * 3)
+    for size in (60, 120, 500):
+        contents = [c["content"] for c in TextChunker(chunk_size=size, chunk_overlap=0).chunk_text(text)]
+        assert contents, "不该产出 0 块"
+        assert all(len(c) <= size for c in contents), (size, [len(c) for c in contents])
 
 
 def test_long_text_is_split_and_reassembles_to_original():
-    text = "abcdefghij" * 12  # 120 chars, no sentence terminator
-    chunker = TextChunker(chunk_size=50, chunk_overlap=10)
+    # 用**非周期**文本：周期文本（如 "abcdefghij"×12）会让「去重叠」误判出假重合，
+    # 断言失败却跟实现无关（踩过一次）。
+    text = "".join(chr(0x4E00 + i) for i in range(120))
+    contents = [
+        c["content"] for c in TextChunker(chunk_size=50, chunk_overlap=10).chunk_text(text)
+    ]
 
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    # 120 字符 / 每块 50 / 重叠 10 → 起点 0、40、80，长度 50/50/40
-    assert [len(c) for c in contents] == [50, 50, 40]
-    assert _reassemble(contents, 10) == text
+    assert len(contents) > 1
+    assert all(len(c) <= 50 for c in contents)
+    assert _merge(contents, 10) == text
 
 
 def test_chinese_text_is_cut_on_character_boundaries():
-    text = "数据库连接池耗尽导致请求超时" * 8  # 14 chars * 8 = 112 chars
-    chunker = TextChunker(chunk_size=50, chunk_overlap=10)
+    text = "数据库连接池耗尽导致请求超时" * 8
+    chunks = TextChunker(chunk_size=50, chunk_overlap=10).chunk_text(text)
+    contents = [c["content"] for c in chunks]
 
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    assert [len(c) for c in contents] == [50, 50, 32]
-    assert contents == [text[0:50], text[40:90], text[80:112]]
-    assert _reassemble(contents, 10) == text
-    # no replacement characters / broken code points
+    assert len(contents) > 1
+    assert _merge(contents, 10) == text
     for content in contents:
-        assert "\ufffd" not in content
-        assert all("\u4e00" <= char <= "\u9fff" for char in content)
+        assert "\ufffd" not in content            # 没有切坏的码位
+        assert all("\u4e00" <= ch <= "\u9fff" for ch in content)
 
 
 def test_every_chunk_carries_the_same_metadata():
-    chunker = TextChunker(chunk_size=20, chunk_overlap=5)
     metadata = {"doc_id": 3, "title": "SOP"}
+    chunks = TextChunker(chunk_size=20, chunk_overlap=5).chunk_text("x" * 55, metadata=metadata)
 
-    chunks = chunker.chunk_text("x" * 55, metadata=metadata)
-
-    assert len(chunks) == 4
+    assert len(chunks) > 1
     assert all(chunk["metadata"] == metadata for chunk in chunks)
 
 
-def test_chunk_overlap_is_applied():
-    """G1 已修：相邻分块必须共享 overlap 个字符。
+def test_overlap_never_exceeds_configured_value():
+    text = "".join(f"步骤{i}。" for i in range(120))
+    contents = [
+        c["content"] for c in TextChunker(chunk_size=120, chunk_overlap=10).chunk_text(text)
+    ]
 
-    原实现 ``start = end - overlap`` 后面紧跟 ``if start < end: start = end``，
-    因为 overlap > 0 时条件恒真，重叠每次都被抹掉 —— 配置项存在但完全无效。
-    """
-    text = "".join(chr(ord("a") + i % 26) for i in range(60))
-    chunker = TextChunker(chunk_size=20, chunk_overlap=5)
-
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    assert len(contents) == 4
-    assert contents[0] == text[0:20]
     for prev, nxt in zip(contents, contents[1:]):
-        assert nxt.startswith(prev[-5:]), f"相邻分块没有共享 5 个字符：{prev!r} / {nxt!r}"
+        shared = 0
+        for k in range(min(len(prev), len(nxt)), 0, -1):
+            if prev.endswith(nxt[:k]):
+                shared = k
+                break
+        assert shared <= 10, f"重叠 {shared} 超过配置的 10：{prev[-20:]!r} / {nxt[:20]!r}"
 
 
-def test_chunk_overlap_larger_than_chunk_size_does_not_loop_forever():
-    """overlap >= chunk_size 时的保护：必须仍然推进，不能死循环。"""
-    text = "".join(chr(ord("a") + i % 26) for i in range(60))
-    chunker = TextChunker(chunk_size=10, chunk_overlap=20)
+def test_explicit_zero_overlap_is_respected():
+    """G2 已修：显式 chunk_overlap=0 必须生效，不能被默认值顶掉。"""
+    chunker = TextChunker(chunk_size=20, chunk_overlap=0)
 
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
+    assert chunker.chunk_overlap == 0
+
+    contents = [
+        c["content"] for c in chunker.chunk_text("".join(chr(ord("a") + i % 26) for i in range(50)))
+    ]
+    assert "".join(contents) == "".join(chr(ord("a") + i % 26) for i in range(50))
+
+
+def test_explicit_chunk_size_is_respected_and_invalid_rejected():
+    assert TextChunker(chunk_size=15).chunk_size == 15
+    with pytest.raises(ValueError):
+        TextChunker(chunk_size=0)
+    with pytest.raises(ValueError):
+        TextChunker(chunk_overlap=-1)
+
+
+def test_overlap_larger_than_chunk_size_does_not_loop_forever():
+    """overlap >= chunk_size：必须仍然推进，不能死循环。"""
+    contents = [
+        c["content"]
+        for c in TextChunker(chunk_size=10, chunk_overlap=20).chunk_text(
+            "".join(chr(ord("a") + i % 26) for i in range(60))
+        )
+    ]
 
     assert len(contents) >= 2
     assert "".join(contents) != ""
 
 
-def test_explicit_zero_overlap_is_respected():
-    """G2 已修：显式传 chunk_overlap=0 必须生效，不能被默认值 50 顶掉。
-
-    原实现 ``chunk_overlap or settings.CHUNK_OVERLAP`` 把 0 当成「没传」，
-    「不要重叠」这个合法配置根本无法表达。
-    """
-    chunker = TextChunker(chunk_size=20, chunk_overlap=0)
-
-    assert chunker.chunk_overlap == 0
-
-    text = "".join(chr(ord("a") + i % 26) for i in range(50))
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    assert [len(c) for c in contents] == [20, 20, 10]
-    assert "".join(contents) == text  # 无重叠：直接拼接就是原文
-
-
-def test_explicit_chunk_size_is_respected_when_zero_overlap():
-    """chunk_size 同样不能用 or 判断（0 会被静默替换，负数会死循环）。"""
-    chunker = TextChunker(chunk_size=15)
-
-    assert chunker.chunk_size == 15
-
-    with pytest.raises(ValueError):
-        TextChunker(chunk_size=0)
-
-
-def test_chunk_never_exceeds_chunk_size():
-    """G3 已修：单块长度必须 <= chunk_size。
-
-    原实现从 ``start + chunk_size`` 往后找句子边界（最多再走 50 字符），
-    这块 23 字符、chunk_size=10 的文本会整段落进一个块里。
-    """
-    text = "A" * 10 + "B" * 12 + "。"
-    chunker = TextChunker(chunk_size=10, chunk_overlap=5)
-
-    chunks = chunker.chunk_text(text)
-    contents = [chunk["content"] for chunk in chunks]
-
-    assert len(chunks) == 4
-    assert [len(c) for c in contents] == [10, 10, 10, 8]
-    assert all(len(c) <= chunker.chunk_size for c in contents)
-    assert _reassemble(contents, 5) == text
-    assert [chunk["chunk_index"] for chunk in chunks] == [0, 1, 2, 3]
-
-
-def test_sentence_boundary_inside_chunk_is_preferred():
-    """句子边界仍然生效，但只在 chunk_size 以内切（不会把块撑长）。"""
-    text = "A" * 18 + "。" + "B" * 40
-    chunker = TextChunker(chunk_size=20, chunk_overlap=0)
-
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    assert contents[0] == "A" * 18 + "。"
-    assert len(contents[0]) == 19 <= chunker.chunk_size
-    assert all(len(c) <= chunker.chunk_size for c in contents)
-    assert "".join(contents) == text
-
-
-def test_early_sentence_boundary_does_not_produce_tiny_chunk():
-    """边界落在块的前半段时硬切，避免「短句 + 长无标点文本」切出碎块。"""
-    text = "短。" + "x" * 58
-    chunker = TextChunker(chunk_size=30, chunk_overlap=0)
-
-    contents = [chunk["content"] for chunk in chunker.chunk_text(text)]
-
-    assert [len(c) for c in contents] == [30, 30]
-
-
-def test_blank_text_yields_no_chunks():
-    """G4 已修：空 / 纯空白内容返回空列表，不能产出 content=="" 的空块。"""
-    chunker = TextChunker(chunk_size=50, chunk_overlap=5)
-
-    assert chunker.chunk_text("   \n\t ") == []
-    assert chunker.chunk_text("") == []
-    assert chunker.chunk_text("\n\n\n") == []
-
-
-def test_markdown_sections_are_split_by_heading():
-    markdown = "# 概述\n短内容\n## 详情\n" + "细节。" * 15
-    chunker = TextChunker(chunk_size=30, chunk_overlap=5)
-
-    chunks = chunker.chunk_markdown(markdown)
-
-    assert chunks[0]["content"] == "# 概述\n短内容"
-    assert chunks[0]["metadata"] == {"section": "概述"}
-    assert chunks[0]["chunk_index"] == 0
-    assert [chunk["chunk_index"] for chunk in chunks] == list(range(len(chunks)))
-    assert [chunk["metadata"]["section"] for chunk in chunks][1:] == ["详情"] * (
-        len(chunks) - 1
-    )
-    # the long section was split into several chunks
-    assert len(chunks) >= 2
-    long_section = _reassemble([chunk["content"] for chunk in chunks[1:]], 5)
-    # chunk_text collapses whitespace, so the heading newline becomes a space
-    assert long_section == "## 详情 " + "细节。" * 15
-
-
-def test_markdown_without_heading_uses_placeholder_section():
-    chunker = TextChunker(chunk_size=100, chunk_overlap=5)
-
-    chunks = chunker.chunk_markdown("没有任何标题的内容")
+def test_markdown_heading_becomes_heading_path():
+    chunks = TextChunker(chunk_size=200).chunk_text("# A\n\n## B\n正文内容\n")
 
     assert len(chunks) == 1
-    assert chunks[0]["metadata"] == {"section": "未命名章节"}
+    assert chunks[0]["metadata"]["heading_path"] == "A > B"
+    assert chunks[0]["metadata"]["heading"] == "B"
+    # 前缀参与嵌入：查「B 的正文」时标题本身就能命中
+    assert chunks[0]["content"].startswith("《A > B》")
+
+
+def test_markdown_without_heading_has_no_heading_keys():
+    """老实现塞 {"section": "未命名章节"}，新实现不塞空键 —— 空字符串会被当成「有章节」。"""
+    chunks = TextChunker(chunk_size=100, chunk_overlap=5).chunk_text("没有任何标题的内容")
+
+    assert len(chunks) == 1
+    assert "heading_path" not in chunks[0]["metadata"]
+    assert "heading" not in chunks[0]["metadata"]
+    assert not chunks[0]["content"].startswith("《")
+
+
+def test_heading_only_section_produces_no_chunk():
+    """父标题小节全是标题行：嵌出来什么都代表不了，只会白占召回名额。"""
+    chunks = TextChunker(chunk_size=200).chunk_text("# 一级标题\n\n## 二级标题\n")
+
+    assert chunks == []
+
+
+def test_code_block_is_kept_whole():
+    text = (
+        "# 重启步骤\n\n"
+        "```bash\nkubectl rollout restart deploy/zebra-api -n zebra\nkubectl get pods -n zebra\n```\n\n"
+        "执行完看 Pod 是否 Ready。\n"
+    )
+    chunks = TextChunker(chunk_size=60, chunk_overlap=0).chunk_text(text)
+
+    code_chunks = [c for c in chunks if "kubectl rollout restart" in c["content"]]
+    assert len(code_chunks) == 1
+    # 整块保留：开头的 ``` 和结尾的 ``` 在同一块里
+    assert code_chunks[0]["content"].count("```") == 2
+
+
+def test_table_is_kept_whole():
+    text = "# 参数\n\n| 参数 | 默认 |\n|---|---|\n| timeout | 30s |\n| retries | 3 |\n"
+    chunks = TextChunker(chunk_size=40, chunk_overlap=0).chunk_text(text)
+
+    table_chunks = [c for c in chunks if "| timeout |" in c["content"]]
+    assert len(table_chunks) == 1
+    assert "| retries |" in table_chunks[0]["content"]
+
+
+def test_markdown_alias_still_works():
+    """chunk_markdown 是旧接口，pipeline / 外部脚本还在用。"""
+    chunks = TextChunker(chunk_size=200).chunk_markdown("# A\n\n正文\n")
+
+    assert len(chunks) == 1
+    assert chunks[0]["metadata"]["heading_path"] == "A"

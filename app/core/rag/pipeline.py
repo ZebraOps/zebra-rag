@@ -68,23 +68,39 @@ class RAGPipeline:
         existing = (await db.execute(
             select(Chunk).where(Chunk.doc_id == document.doc_id)
         )).scalars().all()
-        by_content = {c.content: c for c in existing}
+        # 按内容建**队列**而不是 dict：同一篇里可以有两块内容完全相同
+        # （长文里重复的「x」段落、模板化的命令块），用 dict 会把第二块当成
+        # 「已复用」直接丢掉 —— 实测 "x"*1200 切出 3 块只入库 2 块，正文少了 200 字。
+        from collections import defaultdict, deque
+        pool: dict[str, deque] = defaultdict(deque)
+        for c in existing:
+            pool[c.content].append(c)
 
-        to_embed = [t for t in new_texts if t not in by_content]
+        to_embed: list[str] = []
+        wanted: dict[str, int] = defaultdict(int)
+        for t in new_texts:
+            wanted[t] += 1
+        for t, need in wanted.items():
+            have = len(pool.get(t, ()))
+            if need > have:
+                to_embed.extend([t] * (need - have))
         reused = len(new_texts) - len(to_embed)
 
         embeddings: dict[str, list] = {}
         if to_embed:
             vecs = await get_embedding_service().embed_batch(to_embed)
-            embeddings = dict(zip(to_embed, vecs))
+            # to_embed 里可能同一个文本出现多次（need > have 的差量），按序取
+            for text, vec in zip(to_embed, vecs):
+                embeddings[text] = vec
 
         # 3. 同步块：保留内容未变的（复用 id 与向量），插入新增的，删掉消失的
         keep_ids = set()
         chunks = []
         for i, chunk_data in enumerate(chunks_data):
             text = chunk_data["content"]
-            if text in by_content:
-                chunk = by_content[text]
+            reusable = pool.get(text)
+            if reusable:
+                chunk = reusable.popleft()
                 keep_ids.add(chunk.chunk_id)
                 # 位置和元数据可能变（前面插了段落），要跟着更新
                 chunk.chunk_index = i

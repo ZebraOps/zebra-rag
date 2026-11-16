@@ -21,6 +21,10 @@ from typing import List, Optional
 
 from app.core.config import get_settings
 
+# 换行常量：源码里不写字面转义（历史上被脚本转义搞坏过两次），统一用 chr(10) 拼
+LF = chr(10)
+JOIN = LF + LF
+
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE_RE = re.compile(r"^\s*(```|~~~)")
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])\s*")
@@ -36,6 +40,19 @@ def _normalize(text: str) -> str:
 
 def _is_table_line(line: str) -> bool:
     return line.lstrip().startswith("|")
+
+
+def _meta_with_heading(base: dict, heading_path: str) -> dict:
+    """没有标题就不要塞空键。
+
+    空字符串进 metadata 会被当成「有章节路径」：前端会渲染一个空的「位置：」，
+    检索侧也会误判块属于某个章节。
+    """
+    meta = dict(base)
+    if heading_path:
+        meta["heading_path"] = heading_path
+        meta["heading"] = heading_path.split(" > ")[-1]
+    return meta
 
 
 class StructureChunker:
@@ -66,11 +83,7 @@ class StructureChunker:
                 chunks.append({
                     "content": piece["content"],
                     "chunk_index": len(chunks),
-                    "metadata": {
-                        **base_meta,
-                        "heading_path": heading_path,
-                        "heading": heading_path.split(" > ")[-1] if heading_path else "",
-                    },
+                    "metadata": _meta_with_heading(base_meta, heading_path),
                 })
         return chunks
 
@@ -164,7 +177,9 @@ class StructureChunker:
     def _pack(self, lines: List[str], heading_path: str) -> List[dict]:
         """把一节的原子块打包成 <= chunk_size 的块。"""
         prefix = f"《{heading_path}》\n" if heading_path else ""
-        budget = max(self.chunk_size - len(prefix), 80)   # 前缀占位，别把正文挤没
+        # 下限取 min(80, chunk_size)：早期写死 80 会让 chunk_size=60 的集合产出 80 字的块，
+        # 「单块长度 ≤ chunk_size」这条不变量直接破掉（用 60 试一次就能看到）。
+        budget = max(self.chunk_size - len(prefix), min(80, self.chunk_size))
 
         blocks = self._atomic_blocks(lines)
         # 只有标题行、没有正文的小节（父标题）不产块：那种块全是「## 步骤」四个字，
@@ -177,29 +192,48 @@ class StructureChunker:
         out: List[dict] = []
         buf: List[str] = []
         buf_len = 0
+        carry = ""            # 上一块末尾，作为下一块的开头（块间重叠）
 
         def emit() -> None:
-            nonlocal buf, buf_len
-            if buf:
-                body = "\n\n".join(buf).strip()
-                if body:
-                    out.append({"content": prefix + body})
+            nonlocal buf, buf_len, carry
+            if not buf:
+                return
+            body = JOIN.join(buf).strip()
             buf, buf_len = [], 0
+            if not body:
+                return
+            text = (carry + JOIN + body) if carry else body
+            if len(text) > self.chunk_size:       # 重叠把块挤爆了就不带重叠
+                text = body
+            out.append({"content": prefix + text})
+            carry = text[-self.chunk_overlap:] if self.chunk_overlap else ""
 
         for block in blocks:
             if len(block) > budget:
                 # 单块就超预算：代码块 / 表格整块保留（切开只会更难用），
                 # 普通长段落按句子再打包
                 emit()
-                if block.lstrip().startswith(("```", "~~~")) or _is_table_line(block.split("\n")[0]):
+                if block.lstrip().startswith(("```", "~~~")) or _is_table_line(block.split(LF)[0]):
+                    # 代码块 / 表格整块保留：切开只会更难用（半截命令没法照做）
                     out.append({"content": prefix + block})
+                    carry = ""
                 else:
                     for piece in self._split_long(block, budget):
                         out.append({"content": prefix + piece})
+                    carry = ""
                 continue
 
-            if buf_len + len(block) + (2 if buf else 0) > budget:
+            # carry 也算进预算，否则带重叠之后块会超过 chunk_size
+            room = budget - (len(carry) + 2 if carry else 0)
+            if room < 1:
+                carry = ""
+                room = budget
+            if buf_len + len(block) + (2 if buf else 0) > room:
                 emit()
+                room = budget - (len(carry) + 2 if carry else 0)
+                if room < 1:
+                    carry = ""
+                    room = budget
             buf.append(block)
             buf_len += len(block) + (2 if len(buf) > 1 else 0)
 

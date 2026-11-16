@@ -55,17 +55,20 @@ async def test_query_returns_answer_sources_and_history(client, corpus, offline_
     prompt = offline_rag.llm.prompts[-1]
     assert prompt["question"] == "redis timeout"
     assert data["answer"] == f"FAKE_ANSWER[redis timeout]ctx_chars={len(prompt['context'])}"
-    assert prompt["context"].startswith(f"[文档1]\n{REDIS}\n")
+    assert prompt["context"].startswith(f"[1] 《{corpus.incident.title}》")
 
     assert len(data["sources"]) == 3
     # 出处现在带文档标题（只有 doc_id 的「出处」得让人自己去库里查）
-    assert data["sources"][0] == {
-        "doc_id": corpus.incident.doc_id,
-        "title": corpus.incident.title,
-        "collection_id": corpus.incident.collection_id,
-        "content": REDIS + "...",
-        "chunk_index": 0,
-    }
+    # 2026-11 又加了 score / via / rerank_score / heading_path：断言关键字段即可，
+    # 别把整个 dict 钉死 —— 每加一个诊断字段就要改一次测试。
+    first = data["sources"][0]
+    assert first["doc_id"] == corpus.incident.doc_id
+    assert first["title"] == corpus.incident.title
+    assert first["collection_id"] == corpus.incident.collection_id
+    assert first["content"] == REDIS + "..."
+    assert first["chunk_index"] == 0
+    assert first["via"] in ("vector", "keyword", "both")
+    assert isinstance(first["score"], float)
     assert data["sources"][1]["content"] == MYSQL + "..."
     assert data["sources"][2]["doc_id"] == corpus.practice.doc_id
 
@@ -105,8 +108,10 @@ async def test_query_with_no_matching_collection_returns_no_sources(
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["sources"] == []
-    assert offline_rag.llm.prompts[-1]["context"] == ""
-    assert data["answer"] == "FAKE_ANSWER[redis timeout]ctx_chars=0"
+    # 2026-11 起：检索不到任何片段时直接拒答，不再把空上下文丢给模型
+    assert data["refused"] is True
+    assert "没有找到" in data["answer"] or "没有" in data["answer"]
+    assert offline_rag.llm.prompts == []      # 一次模型调用都不该发生
 
     history = (await corpus.session.scalars(select(QueryHistory))).all()
     assert len(history) == 1
@@ -135,12 +140,14 @@ async def test_query_filters_results_by_doc_type(client, corpus, offline_rag):
 
 
 async def test_query_on_empty_knowledge_base_still_answers(client, offline_rag):
+    """空知识库：接口仍然 200，但要明确拒答并说明原因（不再让模型硬编）。"""
     response = await client.post("/api/query", json={"question": "anything"})
 
     assert response.status_code == 200
     data = response.json()["data"]
     assert data["sources"] == []
-    assert data["answer"] == "FAKE_ANSWER[anything]ctx_chars=0"
+    assert data["refused"] is True
+    assert "anything" in data["answer"]
     assert data["query_id"] == 1
 
 
@@ -159,7 +166,9 @@ async def test_query_top_k_limits_retrieval_and_sources(client, corpus, offline_
     assert len(data["sources"]) == 1
     assert data["sources"][0]["content"] == REDIS + "..."
     # 只有 1 条进入 LLM 上下文
-    assert offline_rag.llm.prompts[-1]["context"] == f"[文档1]\n{REDIS}\n"
+    ctx = offline_rag.llm.prompts[-1]["context"]
+    assert ctx.startswith(f"[1] 《{corpus.incident.title}》")
+    assert "[2]" not in ctx
 
 
 async def test_query_top_k_two_keeps_two_sources(client, corpus, offline_rag):
@@ -169,7 +178,8 @@ async def test_query_top_k_two_keeps_two_sources(client, corpus, offline_rag):
 
     data = response.json()["data"]
     assert len(data["sources"]) == 2
-    assert offline_rag.llm.prompts[-1]["context"].count("[文档") == 2
+    ctx = offline_rag.llm.prompts[-1]["context"]
+    assert "[1]" in ctx and "[2]" in ctx and "[3]" not in ctx
 
 
 async def test_query_rejects_empty_question(client):

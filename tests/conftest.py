@@ -80,6 +80,10 @@ os.environ["PG_DB"] = TEST_DB
 os.environ["PG_SERVER"] = f"{TEST_PG_HOST}:{TEST_PG_PORT}"
 os.environ["PG_USER"] = PG_USER
 os.environ["PG_PASSWORD"] = PG_PASSWORD
+# 单测里的向量是确定性替身（字面哈希），相似度天然低于线上阈值 0.45；
+# 不关掉阈值会把「检索链路」和「阈值拒答」两件事混在一起测。
+# 阈值本身另有专门用例（test_query_threshold_*.py）。
+os.environ.setdefault("MIN_SCORE", "0")
 os.environ.setdefault("CHUNK_SIZE", "500")
 os.environ.setdefault("CHUNK_OVERLAP", "50")
 
@@ -130,6 +134,9 @@ async def _create_schema() -> None:
             current_db = await conn.scalar(text("select current_database()"))
             assert current_db == TEST_DB, f"connected to {current_db}, expected {TEST_DB}"
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            # 关键词检索路要 pg_trgm：不装的话 hybrid_search 会静默降级成纯向量
+            # （只打一条 warning），单测就永远测不到关键词路。
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
             await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
     finally:
