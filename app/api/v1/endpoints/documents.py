@@ -208,6 +208,15 @@ async def update_document(
     if new_collection_id is not None:
         if await db.get(Collection, new_collection_id) is None:
             return error_response(404, "Collection not found")
+        # 把文档移进一个自己没权限的集合 = 越权写入（之后搜不到、也改不回来），必须拦
+        ensure_collection_allowed(request, new_collection_id)
+
+    # G17：换集合时 chunks.collection_id 必须跟着变。
+    # 检索按 chunks.collection_id 过滤，只改 documents 会让这篇文档：旧集合里还能搜到、
+    # 新集合里搜不到 —— 数据看着对、行为全错。
+    collection_changed = (
+        new_collection_id is not None and new_collection_id != doc.collection_id
+    )
 
     for field, value in update_data.items():
         setattr(doc, field, value)
@@ -238,6 +247,15 @@ async def update_document(
                 message="Document updated but re-indexing failed",
                 data=DocumentResponse.model_validate(fresh) if fresh else None,
             )
+
+    # 只改集合、正文没动：向量本身没变，不需要重跑 embedding，改归属即可
+    if collection_changed and not content_changed:
+        from sqlalchemy import update as sa_update
+        from app.models import Chunk
+        await db.execute(
+            sa_update(Chunk).where(Chunk.doc_id == doc_id).values(collection_id=doc.collection_id)
+        )
+        await db.commit()
 
     return ResponseModel(data=DocumentResponse.model_validate(doc))
 
