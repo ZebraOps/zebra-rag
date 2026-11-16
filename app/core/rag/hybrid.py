@@ -149,6 +149,54 @@ async def keyword_sims(query: str, chunk_ids: List[int], db: AsyncSession) -> di
         return {}
 
 
+def _as_floats(vec) -> List[float]:
+    """pgvector 的列取回来可能是 list / numpy array，统一成 float 列表。"""
+    try:
+        return [float(x) for x in vec]
+    except TypeError:
+        return []
+
+
+def _cos(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def mmr_select(
+    items: List[tuple[Chunk, dict]],
+    embeddings: dict[int, List[float]],
+    top_k: int,
+    lam: float = 0.7,
+) -> List[tuple[Chunk, dict]]:
+    """MMR：在相关性和多样性之间取平衡，避免 top_k 被同一篇文档的相邻块占满。
+
+    score = λ·relevance − (1−λ)·max_sim(已选)
+    relevance 用 rerank 分（有的话），否则用向量相似度；两者都是 0~1。
+    """
+    if top_k <= 0 or not items:
+        return items[:top_k]
+    selected: List[tuple[Chunk, dict]] = []
+    pool = list(items)
+    while pool and len(selected) < top_k:
+        best_idx, best_score = 0, -1e9
+        for i, (chunk, meta) in enumerate(pool):
+            rel = meta.get("rerank_score")
+            if rel is None:
+                rel = meta.get("score") or 0.0
+            sim = 0.0
+            if selected:
+                mine = embeddings.get(chunk.chunk_id) or []
+                sim = max((_cos(mine, embeddings.get(c.chunk_id) or []) for c, _ in selected), default=0.0)
+            score = lam * float(rel) - (1 - lam) * sim
+            if score > best_score:
+                best_idx, best_score = i, score
+        selected.append(pool.pop(best_idx))
+    return selected
+
 def rrf_fuse(
     vector_hits: Sequence[Chunk],
     keyword_hits: Sequence[Chunk],
@@ -216,6 +264,7 @@ async def hybrid_search(
     top_k: int,
     db: AsyncSession,
     rerank_enabled: bool = True,
+    mmr_enabled: bool = True,
 ) -> List[tuple[Chunk, dict]]:
     """向量 + 关键词 → RRF。每块带 vector_sim / keyword_sim / via / rrf_score。
 
@@ -285,8 +334,29 @@ async def hybrid_search(
                 if chunk.chunk_id in score_by_id:
                     meta["rerank_score"] = round(score_by_id[chunk.chunk_id], 4)
             # 没被打分的（理论上不该有）排到最后，保持相对顺序
-            out = sorted(out, key=lambda pair: -score_by_id.get(pair[0].chunk_id, -1.0))[:top_k]
+            # 注意：这里**不能**截到 top_k —— MMR 只能在候选集里挑，
+            # 候选只剩 5 条时它再怎么去冗余也换不出别的文档（实测文档覆盖数完全没变）。
+            out = sorted(out, key=lambda pair: -score_by_id.get(pair[0].chunk_id, -1.0))
 
+    # MMR 去冗余：同一篇文档的相邻块常常一起被召回，四个位置讲的是同一件事。
+    # 在 rerank 之后做（rerank 只管单条相关性，不管彼此重复），只对候选集取子集。
+    if mmr_enabled and len(out) > 1:
+        from app.core.config import get_settings as _gs
+        st = _gs()
+        try:
+            ids = [c.chunk_id for c, _ in out]
+            rows = (await db.execute(
+                select(Chunk.chunk_id, Chunk.embedding).where(Chunk.chunk_id.in_(ids))
+            )).all()
+            embs = {r[0]: _as_floats(r[1]) for r in rows}
+            before = len(out)
+            out = mmr_select(out, embs, top_k, lam=float(getattr(st, "MMR_LAMBDA", 0.7)))
+            log.info("MMR：候选 %s → 保留 %s（λ=%s）", before, len(out),
+                     getattr(st, "MMR_LAMBDA", 0.7))
+        except Exception as exc:                 # noqa: BLE001
+            log.warning("MMR 计算失败，保留原顺序：%s", exc)
+
+    out = out[:top_k]
     max_terms = max(matched.values(), default=0)
     any_strong = any(strong.values())
     for _, meta in out:

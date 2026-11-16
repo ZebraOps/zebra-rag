@@ -1,7 +1,9 @@
 """
 RAG查询API端点
 """
+import json
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.responses import error_response
@@ -65,6 +67,7 @@ async def rag_query(
             min_score=data.min_score,
             hybrid=data.hybrid,
             rerank=data.rerank,
+            mmr=data.mmr,
             db=db
         )
     except EmbeddingDimensionError as exc:
@@ -79,4 +82,97 @@ async def rag_query(
             best_score=result.get("best_score"),
             query_id=result["query_id"]
         )
+    )
+
+@router.post("/stream")
+async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSession = Depends(get_async_db)):
+    """流式问答（SSE）。
+
+    事件顺序：`sources`（先给出处，用户能立刻看到在查什么）→ 若干 `delta` → `done`。
+    拒答时只发 `refused` + `done`，不发 delta —— 前端按这个区分「没资料」和「答错了」。
+
+    为什么要单独一个端点而不是给 /query 加 stream 参数：一次性返回和流式返回的
+    错误处理、超时、日志都不同；混在一个端点里会让两条路径都变复杂。
+    """
+    require_rag_enabled()
+    restrict, allowed = collection_scope(request)
+    effective_collections = data.collection_ids
+    if restrict:
+        if not allowed:
+            raise HTTPException(status_code=403, detail="当前账号未被分配任何知识库集合")
+        if effective_collections:
+            effective_collections = [c for c in effective_collections if c in allowed]
+            if not effective_collections:
+                raise HTTPException(status_code=403, detail="无权检索所选知识库集合")
+        else:
+            effective_collections = allowed
+
+    user_id = request.state.user_id
+
+    async def events():
+        def sse(event: str, payload: dict) -> str:
+            data = json.dumps(payload, ensure_ascii=False)
+            return "event: " + event + chr(10) + "data: " + data + chr(10) + chr(10)
+
+        try:
+            prepared = await rag_pipeline.query(
+                question=data.question,
+                collection_ids=effective_collections,
+                doc_types=data.doc_types,
+                user_id=int(user_id) if user_id else None,
+                top_k=data.top_k,
+                min_score=data.min_score,
+                hybrid=data.hybrid,
+                rerank=data.rerank,
+                mmr=data.mmr,
+                return_context=True,
+                db=db,
+            )
+        except Exception as exc:                  # noqa: BLE001
+            yield sse("error", {"message": f"{type(exc).__name__}: {exc}"})
+            return
+
+        if prepared.get("refused"):
+            yield sse("refused", {"answer": prepared.get("answer"),
+                                  "best_score": prepared.get("best_score")})
+            yield sse("done", {"query_id": prepared.get("query_id")})
+            return
+
+        sources = prepared.get("sources") or []
+        yield sse("sources", {"sources": sources})
+
+        pieces: list[str] = []
+        try:
+            from app.core.rag.llm_client import get_llm_client
+            async for piece in get_llm_client().stream_answer(data.question, prepared["context"]):
+                pieces.append(piece)
+                yield sse("delta", {"text": piece})
+        except Exception as exc:                  # noqa: BLE001
+            yield sse("error", {"message": f"{type(exc).__name__}: {exc}"})
+
+        answer = "".join(pieces)
+        query_id = None
+        try:
+            from app.models import QueryHistory
+            history = QueryHistory(
+                user_id=int(user_id) if user_id else None,
+                query_text=data.question,
+                answer_text=answer,
+                source_docs=[s.get("doc_id") for s in sources[:5]],
+            )
+            db.add(history)
+            await db.commit()
+            await db.refresh(history)
+            query_id = history.query_id
+        except Exception as exc:                  # noqa: BLE001
+            # 回答已经推给用户了，落库失败不能把已经出现的答案再撤回
+            import logging
+            logging.getLogger(__name__).warning("流式问答落库失败：%s", exc)
+
+        yield sse("done", {"query_id": query_id})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

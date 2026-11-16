@@ -3,6 +3,7 @@
 支持glm-5对话模型
 """
 from typing import List, Dict, Any, Optional
+import json
 import httpx
 import logging
 
@@ -104,6 +105,63 @@ class TencentLLMClient:
         ]
 
         return await self.chat_completion(messages)
+
+
+    async def stream_answer(self, question: str, context: str,
+                            system_prompt: Optional[str] = None):
+        """流式生成：逐块 yield 文本片段。
+
+        与 generate_answer 用同一套 system prompt —— 引用编号的要求不能两条路径不一样，
+        否则流式和不流式给出的答案风格会互相打架。
+        """
+        if not system_prompt:
+            system_prompt = (
+                "你是一个专业的 DevOps/SRE 运维助手，只依据提供的知识库资料回答。" + chr(10) +
+                "要求：" + chr(10) +
+                "1. 只能使用资料里的信息；资料没写的内容，直接说「知识库中没有相关资料」" + chr(10) +
+                "2. 每一条结论后面标注来源编号，例如 [1]、[2]" + chr(10) +
+                "3. 步骤按顺序编号，命令用代码块" + chr(10) +
+                "4. 不要把资料整段粘贴回来，用你自己的话概括")
+        s = get_settings()
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "知识库内容：" + chr(10) + context + chr(10) + chr(10) + "用户问题：" + question},
+        ]
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                async with client.stream(
+                    "POST",
+                    f"{s.LLM_API_ENDPOINT}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {s.OPENAI_API_KEY}",
+                             "Content-Type": "application/json"},
+                    json={"model": s.LLM_MODEL, "messages": messages,
+                          "temperature": s.LLM_TEMPERATURE, "max_tokens": s.LLM_MAX_TOKENS,
+                          "stream": True},
+                ) as resp:
+                    if resp.status_code != 200:
+                        body = (await resp.aread()).decode("utf-8", "ignore")[:200]
+                        logger.error("流式生成失败 %s: %s", resp.status_code, body)
+                        yield f"（模型调用失败：HTTP {resp.status_code}）"
+                        return
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = (choices[0].get("delta") or {}).get("content")
+                        if delta:
+                            yield delta
+        except Exception as exc:                  # noqa: BLE001
+            logger.error("流式生成异常：%s", exc)
+            yield f"（生成中断：{type(exc).__name__}）"
 
 
 # 全局LLM客户端实例

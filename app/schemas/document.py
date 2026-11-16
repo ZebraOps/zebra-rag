@@ -108,6 +108,8 @@ class QueryRequest(BaseModel):
     hybrid: Optional[bool] = None
     # rerank 开关覆盖：不传用服务端配置（评测 A/B 用）
     rerank: Optional[bool] = None
+    # MMR 去冗余开关覆盖（评测 A/B 用）
+    mmr: Optional[bool] = None
 
 
 class QueryResponse(BaseModel):

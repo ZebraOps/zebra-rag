@@ -3,6 +3,7 @@ RAG管道编排
 整合嵌入、检索、LLM生成
 """
 import hashlib
+import logging
 from typing import List, Optional
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +14,8 @@ from app.core.rag.chunking import TextChunker, get_text_chunker
 from app.core.rag.retrieval import get_retrieval_service
 from app.core.rag.llm_client import get_llm_client
 from app.core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 # 关键词命中的最低可信度：trigram 相似度 0.15 大致等于「块里覆盖了查询的多数词条」，
 # 低于它就是零散字重合（只命中「怎么」「的」这类），不该进上下文。
@@ -57,37 +60,67 @@ class RAGPipeline:
             await db.commit()
             return []
 
-        # 2. 批量嵌入
-        # 先嵌入再删除旧块：embedding 失败时抛异常回滚，不能出现「旧块删了、
-        # 新块没写进去」——那等于一次失败的重新入库把知识库清空。
-        texts = [chunk["content"] for chunk in chunks_data]
-        embeddings = await get_embedding_service().embed_batch(texts)
+        # 2. 增量索引：只对「内容变了的新块」调 embedding
+        # 原实现每次重新入库都把整篇重嵌一遍：改一个错字也要重嵌全部块，
+        # 文档一多既慢又费钱（embedding 是按 token 计费），而且块 id 全变，
+        # 之前引用过某块的回答/审计记录就对不上了。
+        new_texts = [c["content"] for c in chunks_data]
+        existing = (await db.execute(
+            select(Chunk).where(Chunk.doc_id == document.doc_id)
+        )).scalars().all()
+        by_content = {c.content: c for c in existing}
 
-        # 3. 幂等替换：先删这篇文档上一代的块，再插入新块。
-        # 原来只追加，同一文档第一次入库后再跑一次块就翻倍，检索时同一段
-        # 文本出现两次、白占 top_k 名额。删除与插入在同一个事务（commit 之前）。
-        await db.execute(delete(Chunk).where(Chunk.doc_id == document.doc_id))
+        to_embed = [t for t in new_texts if t not in by_content]
+        reused = len(new_texts) - len(to_embed)
 
-        # 4. 存储分块
+        embeddings: dict[str, list] = {}
+        if to_embed:
+            vecs = await get_embedding_service().embed_batch(to_embed)
+            embeddings = dict(zip(to_embed, vecs))
+
+        # 3. 同步块：保留内容未变的（复用 id 与向量），插入新增的，删掉消失的
+        keep_ids = set()
         chunks = []
         for i, chunk_data in enumerate(chunks_data):
-            chunk = Chunk(
-                doc_id=document.doc_id,
-                collection_id=collection_id,
-                content=chunk_data["content"],
-                chunk_index=chunk_data["chunk_index"],
-                embedding=embeddings[i],
-                chunk_metadata=chunk_data["metadata"]
-            )
-            db.add(chunk)
-            chunks.append(chunk)
+            text = chunk_data["content"]
+            if text in by_content:
+                chunk = by_content[text]
+                keep_ids.add(chunk.chunk_id)
+                # 位置和元数据可能变（前面插了段落），要跟着更新
+                chunk.chunk_index = i
+                chunk.chunk_metadata = chunk_data["metadata"]
+                chunk.collection_id = collection_id
+                db.add(chunk)
+                chunks.append(chunk)
+            else:
+                chunk = Chunk(
+                    doc_id=document.doc_id,
+                    collection_id=collection_id,
+                    content=text,
+                    chunk_index=i,
+                    embedding=embeddings[text],
+                    chunk_metadata=chunk_data["metadata"],
+                )
+                db.add(chunk)
+                chunks.append(chunk)
+
+        stale = [c.chunk_id for c in existing if c.chunk_id not in keep_ids]
+        if stale:
+            await db.execute(delete(Chunk).where(Chunk.chunk_id.in_(stale)))
 
         await db.commit()
 
-        # 刷新以获取ID
         for chunk in chunks:
             await db.refresh(chunk)
 
+        logger.info(
+            "文档 %s 增量索引：共 %d 块，复用 %d，新嵌入 %d，删除 %d",
+            document.doc_id, len(chunks_data), reused, len(to_embed), len(stale),
+        )
+        self.last_index_stats = {
+            "chunks": len(chunks_data), "reused": reused,
+            "embedded": len(to_embed), "removed": len(stale),
+        }
         return chunks
 
     async def _get_chunker(
@@ -141,6 +174,8 @@ class RAGPipeline:
         min_score: Optional[float] = None,
         hybrid: Optional[bool] = None,
         rerank: Optional[bool] = None,
+        mmr: Optional[bool] = None,
+        return_context: bool = False,
         db: AsyncSession = None
     ) -> dict:
         """
@@ -180,8 +215,10 @@ class RAGPipeline:
             # 在 embedding 里几乎没有权重），两路 RRF 融合
             from app.core.rag.hybrid import hybrid_search
             use_rerank = getattr(settings, "RERANK_ENABLED", True) if rerank is None else rerank
+            use_mmr = getattr(settings, "MMR_ENABLED", True) if mmr is None else mmr
             fused = await hybrid_search(question, query_embedding, collection_ids, doc_types,
-                                        top_k, db, rerank_enabled=use_rerank)
+                                        top_k, db, rerank_enabled=use_rerank,
+                                        mmr_enabled=use_mmr)
             hits = [(c, 1.0 - float(m.get("score") or 0.0)) for c, m in fused]
             score_by_chunk = {c.chunk_id: float(m.get("score") or 0.0) for c, m in fused}
             hit_via = {c.chunk_id: m.get("via") for c, m in fused}
@@ -258,6 +295,7 @@ class RAGPipeline:
                 "answer": answer,
                 "sources": [],
                 "refused": True,
+                "context": "",
                 "best_score": round(best, 4),
                 "query_id": history.query_id
             }
@@ -278,6 +316,35 @@ class RAGPipeline:
         # 3.1 上下文组装（编号与 sources 顺序一致，答案里的 [1][2] 才点得回去）
         context = self._assemble_context(chunks, doc_titles)
 
+        sources_payload = [
+            {
+                "doc_id": chunk.doc_id,
+                "title": doc_titles.get(chunk.doc_id, f"文档 {chunk.doc_id}"),
+                "collection_id": chunk.collection_id,
+                "content": chunk.content[:200] + "...",
+                "chunk_index": chunk.chunk_index,
+                "score": round(score_by_chunk.get(chunk.chunk_id, 0.0), 4),
+                # vector / keyword / both：判断「这条是靠语义还是靠字面命中的」
+                "via": hit_via.get(chunk.chunk_id),
+                # 块属于文档的哪一节（结构分块写进 metadata），出处能指出「在文档的哪一段」
+                "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
+                # cross-encoder 相关性分（0~1）：和向量分不是同一量纲，只做参考
+                "rerank_score": (meta_by_chunk.get(chunk.chunk_id) or {}).get("rerank_score"),
+            }
+            for chunk in source_chunks
+        ]
+
+        # 流式端点先要「资料 + 出处」，生成交给它自己逐字推：
+        # 把检索与生成拆开，两条路径共用同一套检索/阈值/拒答逻辑，避免两份口径。
+        if return_context:
+            return {
+                "refused": False,
+                "context": context,
+                "sources": sources_payload,
+                "question": question,
+                "user_id": user_id,
+            }
+
         # 4. 调用LLM生成答案
         answer = await get_llm_client().generate_answer(question, context)
 
@@ -296,23 +363,7 @@ class RAGPipeline:
             "answer": answer,
             # 出处要能点回去：带上文档标题，前端/MCP 直接把标题摆出来，
             # 只有 doc_id 的「出处」等于让人自己去库里查。
-            "sources": [
-                {
-                    "doc_id": chunk.doc_id,
-                    "title": doc_titles.get(chunk.doc_id, f"文档 {chunk.doc_id}"),
-                    "collection_id": chunk.collection_id,
-                    "content": chunk.content[:200] + "...",
-                    "chunk_index": chunk.chunk_index,
-                    "score": round(score_by_chunk.get(chunk.chunk_id, 0.0), 4),
-                    # vector / keyword / both：判断「这条是靠语义还是靠字面命中的」
-                    "via": hit_via.get(chunk.chunk_id),
-                    # 块属于文档的哪一节（结构分块写进 metadata），出处能指出「在文档的哪一段」
-                    "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
-                    # cross-encoder 相关性分（0~1）：和向量分不是同一量纲，只做参考
-                    "rerank_score": (meta_by_chunk.get(chunk.chunk_id) or {}).get("rerank_score"),
-                }
-                for chunk in source_chunks
-            ],
+            "sources": sources_payload,
             "refused": False,
             "query_id": query_history.query_id
         }

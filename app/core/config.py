@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     RERANK_ENABLED: bool = Field(default=True)
     RERANK_MODEL: str = Field(default="gte-rerank-v2")
     RERANK_CANDIDATES: int = Field(default=20)
+    # MMR 去冗余：λ 越大越看重相关性，越小越看重多样性
+    MMR_ENABLED: bool = Field(default=True)
+    MMR_LAMBDA: float = Field(default=0.7)
 
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)

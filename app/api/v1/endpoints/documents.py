@@ -8,9 +8,10 @@ from sqlalchemy import select, func, or_
 
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
-from app.models import Collection, Document
+from app.models import Collection, Document, DocumentVersion
 from app.api.v1.scope import collection_scope, ensure_collection_allowed, ensure_any_allowed
 from app.core.rag.pipeline import rag_pipeline
+from app.core.rag import versions
 import logging
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,13 @@ async def create_document(
     db.add(doc)
     await db.commit()
     await db.refresh(doc)
+
+    # 初始版本快照：之后每次改动都能回滚到这里
+    try:
+        await versions.snapshot(doc, db, source="create",
+                                 actor=request.state.user_name if hasattr(request.state, "user_name") else None)
+    except Exception as exc:                      # noqa: BLE001
+        logger.warning("文档 %s 初始快照失败（不影响创建）：%s", doc.doc_id, exc)
 
     # 入库之后立刻分块 + 嵌入。
     # 之前这个接口只把文档存进库，process_document 从来没有被任何 API 调用过，
@@ -187,6 +195,19 @@ async def update_document(
         return error_response(404, "Document not found")
     ensure_collection_allowed(request, doc.collection_id)
 
+    # 首次改动前先给「旧内容」补一份快照（backfill）：
+    # 否则第一个版本存的是改动后的内容，旧内容从此消失 —— 版本历史等于没有起点。
+    # 这批文档是功能上线前建的，没有历史版本，所以要在这里补。
+    try:
+        has_any = (await db.execute(
+            select(DocumentVersion).where(DocumentVersion.doc_id == doc_id).limit(1)
+        )).scalars().first()
+        if not has_any:
+            await versions.snapshot(doc, db, source="backfill",
+                                     actor=request.state.user_name if hasattr(request.state, "user_name") else None)
+    except Exception as exc:                      # noqa: BLE001
+        logger.warning("文档 %s 补初始快照失败（不影响更新）：%s", doc_id, exc)
+
     # 更新字段
     update_data = data.model_dump(exclude_unset=True)
 
@@ -247,6 +268,13 @@ async def update_document(
                 message="Document updated but re-indexing failed",
                 data=DocumentResponse.model_validate(fresh) if fresh else None,
             )
+
+    # 更新后存快照：记下「谁在什么时候把这条 SOP 改成什么样」
+    try:
+        await versions.snapshot(doc, db, source="update",
+                                 actor=request.state.user_name if hasattr(request.state, "user_name") else None)
+    except Exception as exc:                      # noqa: BLE001
+        logger.warning("文档 %s 更新快照失败（不影响更新）：%s", doc.doc_id, exc)
 
     # 只改集合、正文没动：向量本身没变，不需要重跑 embedding，改归属即可
     if collection_changed and not content_changed:
@@ -314,3 +342,112 @@ async def process_document(
     doc.status = "processed"
     await db.commit()
     return ResponseModel(data={"doc_id": doc_id, "chunks": len(chunks)}, message=f"已重建 {len(chunks)} 个切片")
+
+@router.get("/{doc_id}/versions", response_model=ResponseModel[list])
+async def list_document_versions(
+    doc_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """版本列表（不含正文，列表页不需要几百 KB 的正文）。"""
+    doc = await db.get(Document, doc_id)
+    if not doc:
+        return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
+
+    rows = (await db.execute(
+        select(DocumentVersion)
+        .where(DocumentVersion.doc_id == doc_id)
+        .order_by(DocumentVersion.version.desc())
+    )).scalars().all()
+    return ResponseModel(data=[
+        {
+            "version": v.version,
+            "source": v.source,
+            "change_note": v.change_note,
+            "title": v.title,
+            "status": v.status,
+            "collection_id": v.collection_id,
+            "chars": len(v.content or ""),
+            "created_by": v.created_by,
+            "created_at": v.created_at.isoformat() if v.created_at else None,
+        }
+        for v in rows
+    ])
+
+
+@router.get("/{doc_id}/versions/{version}", response_model=ResponseModel[dict])
+async def get_document_version(
+    doc_id: int,
+    version: int,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """某个版本的完整内容（用于对比/查看历史）。"""
+    doc = await db.get(Document, doc_id)
+    if not doc:
+        return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
+
+    row = (await db.execute(
+        select(DocumentVersion).where(
+            DocumentVersion.doc_id == doc_id, DocumentVersion.version == version
+        )
+    )).scalars().first()
+    if not row:
+        return error_response(404, f"版本 {version} 不存在")
+    return ResponseModel(data={
+        "version": row.version,
+        "title": row.title,
+        "content": row.content,
+        "doc_type": row.doc_type,
+        "status": row.status,
+        "severity": row.severity,
+        "tags": row.tags,
+        "collection_id": row.collection_id,
+        "source": row.source,
+        "change_note": row.change_note,
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    })
+
+
+@router.post("/{doc_id}/versions/{version}/restore", response_model=ResponseModel[DocumentResponse])
+async def restore_document_version(
+    doc_id: int,
+    version: int,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+):
+    """回滚到某个版本：把快照写回文档，并重新切片，最后再存一份「恢复」快照。"""
+    doc = await db.get(Document, doc_id)
+    if not doc:
+        return error_response(404, "Document not found")
+    ensure_collection_allowed(request, doc.collection_id)
+
+    row = (await db.execute(
+        select(DocumentVersion).where(
+            DocumentVersion.doc_id == doc_id, DocumentVersion.version == version
+        )
+    )).scalars().first()
+    if not row:
+        return error_response(404, f"版本 {version} 不存在")
+    if row.collection_id is not None:
+        ensure_collection_allowed(request, row.collection_id)
+
+    for field in ("title", "content", "doc_type", "status", "severity",
+                  "affected_systems", "tags", "collection_id"):
+        setattr(doc, field, getattr(row, field))
+    doc.version = (doc.version or 0) + 1
+    await db.commit()
+    await db.refresh(doc)
+
+    if doc.collection_id:
+        try:
+            await rag_pipeline.process_document(doc, collection_id=doc.collection_id, db=db)
+        except Exception as exc:                  # noqa: BLE001
+            logger.error("回滚后重新切片失败: %s", exc)
+
+    await versions.snapshot(doc, db, source="restore",
+                             actor=request.state.user_name if hasattr(request.state, "user_name") else None)
+    return ResponseModel(message=f"已回滚到 v{version}", data=DocumentResponse.model_validate(doc))
