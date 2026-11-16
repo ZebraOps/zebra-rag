@@ -1,0 +1,31 @@
+{
+  "type": "architecture",
+  "title": "RAG 到底做了什么",
+  "subtitle": "把「模型凭记忆答」换成「先查资料再答」",
+  "eyebrow": "RAG PIPELINE",
+  "lang": "zh-CN",
+  "skin": "light",
+  "motion": "trace",
+  "dir": "LR",
+  "fonts": "system",
+  "nodes": [
+    {"id": "doc", "label": "文档", "sub": "SOP / 复盘", "kind": "input", "row": 0, "col": 0},
+    {"id": "chunk", "label": "切片", "sub": "按结构切", "row": 0, "col": 1},
+    {"id": "emb", "label": "向量化", "sub": "1536 维", "row": 0, "col": 2},
+    {"id": "db", "label": "pgvector", "sub": "存向量", "kind": "store", "row": 0, "col": 3},
+    {"id": "q", "label": "提问", "sub": "用户问题", "kind": "external", "row": 1, "col": 0},
+    {"id": "search", "label": "检索", "sub": "找相关片段", "focal": true, "tag": "top_k", "row": 1, "col": 2},
+    {"id": "llm", "label": "生成", "sub": "只依据资料", "kind": "backend", "row": 1, "col": 3},
+    {"id": "ans", "label": "答案", "sub": "带引用编号", "kind": "external", "row": 1, "col": 4}
+  ],
+  "edges": [
+    ["doc", "chunk", "切", "primary"],
+    ["chunk", "emb", "嵌入", "primary"],
+    ["emb", "db", "写入", "primary"],
+    ["q", "search", "问", "primary"],
+    ["db", "search", "召回", "link"],
+    ["search", "llm", "上下文", "primary"],
+    ["llm", "ans", "输出", "primary"]
+  ],
+  "out": "diagrams/rag-pipeline.html"
+}

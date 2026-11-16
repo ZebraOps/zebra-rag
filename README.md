@@ -66,11 +66,59 @@
 
 知识库与检索服务：文档入库 → 智能分块 → embedding → pgvector → 带引用的问答。
 
-```
-文档上传 → 解析/分块 → embedding → pgvector 入库
-                                      │
-用户提问 ──▶ 召回 top-k ──▶ LLM 组织答案（带出处）
-```
+![RAG 全景](docs/diagrams/rag/d0-overview.png)
+
+*一条完整的 RAG 流水线：上面是入库（文档 → 切片 → 向量 → pgvector），下面是问答（提问 → 检索 → 生成 → 带引用的答案）。*
+
+
+### 入库链路（写）
+
+文档进来之后：结构切片 → 与库内块比对 → **只嵌变化的部分** → 写 chunks + 存版本快照。
+
+![入库链路](docs/diagrams/rag/d1-ingest.png)
+
+- 切片：`StructureChunker`，`chunk_size=500` / `overlap=50`，代码块与表格整块不拆，块前带 `《A > B》` 标题路径
+- 比对：按内容精确匹配复用（`deque` 按重数），改一节 4 块 → 复用 3 / 新嵌 1
+- 拦口：库内存在别的模型的向量时**直接 409**，不让新旧向量混着写（见下方「换模型」）
+
+### 检索链路（读）
+
+两路并行召回 → 加权 RRF 融合 → rerank 精排 → 阈值过滤，最后只留 5 个片段。
+
+![检索链路](docs/diagrams/rag/d2-retrieval.png)
+
+| 环节 | 实现 | 参数 |
+|---|---|---|
+| 向量路 | `pgvector` 余弦 | `ORDER BY embedding <=> q` |
+| 关键词路 | `pg_trgm` + 强词条置顶 | 长标识符（`OOMKilled` / `Seconds_Behind_Master`）单列一档 |
+| 融合 | 加权 RRF | `Σ w/(60+rank)`，平手用 `chunk_id` 定序 |
+| 精排 | `gte-rerank-v2` | 失败**静默退回融合顺序** |
+| 阈值 | `MIN_SCORE=0.45` | 低于直接拒答，不调模型 |
+
+实测（64 用例）：纯向量 Recall 98% / MRR 0.913 → 混合 100% / 0.922 → **+rerank 100% / 0.967**，误拒率 6% → 0%。
+
+### 生成与输出
+
+![生成与输出](docs/diagrams/rag/d3-generation.png)
+
+上下文按 `[n] 《标题》` 编号 → `glm-5.2` 只依据资料作答并要求标引用 → SSE 先出处、再逐字输出（首字实测 1.3–3.5s）。
+
+### 部署与依赖（真实端口）
+
+![部署与依赖](docs/diagrams/rag/d4-deployment.png)
+
+| 组件 | 端口 | 说明 |
+|---|---|---|
+| ZebraAdmin | 4120 | 文档页 / 问答页 / 召回调试页 |
+| ZebraGateway | 4121 | `/rag` 反代（`rewrite=/api`）+ on-behalf-of 鉴权 |
+| **ZebraRAG** | **4124** | 本服务 |
+| 小马 | 4126 | 通过 MCP 调 `rag_query` / `rag_documents` / `rag_document_create` |
+| PostgreSQL | 15432 | `vector` + `pg_trgm` 两个扩展 |
+| platform_config | — | 23 项，30 秒热拉（`remote_config.KEY_MAP`） |
+| 百炼 | 外网 | 三模型同一把 key：embedding / rerank / glm |
+
+> 4 张图的源文件在本仓库 `docs/diagrams/rag/`（SeeCode JSON，改字可重出），
+> 更详细的「节点 → 代码位置」对照表见 `ZebraAgent/docs/RAG-ARCHITECTURE.md`。
 
 **当前状态（2026-11-16 实测）**：RAG **已接入网关与小马**，不再是孤岛。
 
@@ -282,6 +330,52 @@ curl -s -X POST http://127.0.0.1:4121/rag/query \
 MCP 侧对应一个工具 `rag_query`（见 ZebraAgent 仓库 `mcp_server/zebra_mcp/knowledge_tools.py`）。
 
 ---
+
+## 🔁 换模型：哪些能直接换，哪些要先重建
+
+模型分三类，影响面完全不同——**只有 embedding 会动到数据**。
+
+| 换什么 | 数据要迁？ | 会不会坏 | 怎么换 |
+|---|---|---|---|
+| 生成模型（`rag.llm.model`） | 不用 | 不会，直接换 | 平台配置中心，30 秒生效；换完**必须重跑评测**（拒答倾向/引用习惯会变） |
+| 重排模型（`rag.rerank.model`） | 不用 | 不会，失败自动退回融合顺序 | 平台配置中心；换错只会变差不会报错，同样要跑评测 |
+| **embedding 模型**（`rag.embedding.model`） | **要，全量重建** | **会，而且不报错** | 见下面的流程 |
+
+### embedding 换模型为什么会「静默坏」
+
+`chunks.embedding` 里的向量是某个模型在某个向量空间里的坐标。换模型后，旧向量和新查询向量不可比——混在一起检索**不会报错**，只会给出随机结果。
+
+更危险的是配置是**热生效**的：页面上一改 `rag.embedding.model`，30 秒后新入库的文档就用新模型，而库里的老块还是旧向量。
+
+所以现在有三道保护：
+
+1. **`chunks.embedding_model` 记下每块用的是哪个模型**（2026-11 新增）；
+2. **入库时校验**：库里只要还有别的模型的向量，`process` / 改正文 / 上传一律返回 **409**，并给出修法，不再静默写入；
+3. **`GET /health` 暴露一致性**：
+
+```json
+{"embedding_model": "text-embedding-v4", "embedding_dim": 1536,
+ "chunk_models": ["text-embedding-v4"], "stale_chunks": 0, "embedding_consistent": true}
+```
+
+### 换 embedding 的标准流程
+
+```bash
+# 1) 改模型（平台配置中心 / PUT /api/settings），等 30 秒
+# 2) 看现状：会显示 stale_chunks=N、一致性 ❌
+python deploy/scripts/rebuild-embeddings.py
+
+# 3) 确认后执行（逐篇 force 重建，23 篇/80 块约 10 秒）
+python deploy/scripts/rebuild-embeddings.py --apply
+
+# 4) 重跑评测，确认检索质量没退（换模型后阈值 0.45 可能需要重新标定）
+python deploy/scripts/kb-eval.py --run --label post-rebuild
+```
+
+`POST /api/documents/{id}/process?force=true` 是单篇版本：先删该文档切片，再整篇重嵌。
+
+> 注意：重建期间库内是「半新半旧」，检索结果不可信，挑没人用的时候跑。
+> 另外 `chunks.embedding` 的维度是写死在 `vector(1536)` 上的——**换成不同维度的模型要改列**，否则写入直接失败（这个反而安全，至少你知道出事了）。
 
 ## 🧪 本地联调（无真实模型额度时）
 
