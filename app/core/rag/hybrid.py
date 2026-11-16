@@ -95,12 +95,28 @@ async def keyword_search(
         hit_count = hit_count + case((Chunk.content.ilike(f"%{t}%"), 1), else_=0)
     sim = func.similarity(Chunk.content, q)
 
+    # 强词条（长标识符）必须单独排序：它命中一次就等于「块里有这个东西」，
+    # 而「处理」「怎么」这类词几乎每块都有。不单列一档的话，
+    # 含 circuit_breaking_exception 的块会和一堆含「处理」的块同为 hit_count=1，
+    # 再按 trigram 相似度排序就掉出 top_k（实测掉到第 13 名开外，最终排第 5）。
+    strong_terms = [t for t in terms if len(t) >= 8 and t.isascii()]
+    # 没有强词条时不要造一个恒假的 case 表达式：case() 只接受 (cond, value) 元组，
+    # 传单个布尔表达式会直接 500（实测 query 里没有长标识符时就踩到）。
+    strong_expr = None
+    if strong_terms:
+        strong_cond = or_(*[Chunk.content.ilike(f"%{t}%") for t in strong_terms])
+        strong_expr = case((strong_cond, 1), else_=0)
+
     try:
         async with db.begin_nested():
             stmt = (
                 select(Chunk)
                 .where(or_(phrase, *conds))
-                .order_by(phrase.desc(), hit_count.desc(), sim.desc(), Chunk.chunk_id)
+                .order_by(
+                    phrase.desc(),
+                    *([strong_expr.desc()] if strong_expr is not None else []),
+                    hit_count.desc(), sim.desc(), Chunk.chunk_id,
+                )
                 .limit(top_k)
             )
             if collection_ids:
