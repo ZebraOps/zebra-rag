@@ -14,7 +14,7 @@
 
 ## 📖 项目简介
 
-**Zebra-RAG** 是一个面向 DevOps/SRE 场景的 RAG (检索增强生成) 知识库服务，支持故障案例管理、SOP 模板、智能问答。基于 PostgreSQL + pgvector 构建向量存储，集成腾讯 CodingPlan glm-5 模型，为运维团队提供智能知识检索与生成能力。
+**Zebra-RAG** 是一个面向 DevOps/SRE 场景的 RAG（检索增强生成）知识库服务，支持故障案例管理、SOP 模板、智能问答与「问得出出处」的流式回答。基于 PostgreSQL + pgvector 构建向量存储，检索走**混合（向量 + 关键词 RRF）+ rerank**，生成走百炼兼容通道（`glm-5.2` / `text-embedding-v4` / `gte-rerank-v2`），模型与阈值都可经平台配置中心热改。
 
 > 项目主页：[https://gitlab.com/zebra-ops/zebra-rag](https://gitlab.com/zebra-ops/zebra-rag)
 
@@ -24,7 +24,14 @@
 
 - 🎯 **运维场景定制** — 故障案例(incident)、SOP(sop)、指南(guide)、最佳实践(best_practice) 四类文档
 - 🔍 **RAG 智能问答** — 向量检索 + LLM 生成，精准定位知识并生成答案
-- 🧩 **智能分块策略** — 句子边界分块 + Markdown 专用分块，**相邻分块按 overlap 共享字符**（此前该配置从未生效）；入库按文档所属**集合的 `chunk_size`/`chunk_overlap`** 分块，字段为空回退全局配置
+- 🧩 **结构化分块** — 按 Markdown 标题层级切、代码块/表格**整块不拆**，块前带 `heading_path`（`重启服务 SOP > 执行步骤`）；入库按文档所属**集合的 `chunk_size`/`chunk_overlap`** 分块，字段为空回退全局配置
+- 🔎 **混合检索** — 向量（pgvector 余弦）+ 关键词（`pg_trgm`）双路并行，**加权 RRF** 融合，专有名词（`OOMKilled` / `Seconds_Behind_Master`）不再漏召回
+- 🎚️ **rerank** — 百炼 `gte-rerank-v2` 对融合结果重排（MRR 0.922 → 0.967），失败自动退回融合顺序
+- 🛡️ **阈值拒答** — `MIN_SCORE=0.45` 先挡一道，模型再自己判断；答不出来就明确拒答，不编造操作步骤
+- ♻️ **增量索引** — 改一节只重嵌一节（实测 4 块 → 复用 3 / 新嵌 1）
+- 🕰️ **版本回滚** — 每次写入存全量快照，可看内容、可回滚（回滚后自动重建切片）
+- 🌊 **流式输出** — SSE 先给出处再逐字吐答案，首字 1.3–3.5 秒
+- 📏 **可评测** — 64 用例 / 23 篇语料，Recall@5 / MRR@5 / 拒答准确率 / 误拒率 / 引用率五项指标
 - 📥 **创建即入库** — `POST /api/documents` 会当场分块 + 嵌入，`status` 变 `processed`（失败变 `failed` 并记日志）；`PUT` 改 `content` 会重跑分块（幂等替换），正文没变则不动块
 - 📌 **可回溯出处** — 问答返回的 `sources` 带 `title` / `collection_id`，不只是一个 `doc_id`
 - 🔐 **JWT 认证** — HS256 算法，与 ZebraGateway 无缝集成
@@ -227,7 +234,14 @@ app:
 | GET/PUT/DELETE | `/api/collections/{id}` | 集合读写删 |
 | POST | `/api/documents` | **建文档并立即分块 + 嵌入** |
 | GET | `/api/documents?collection_id=` | 文档列表（分页） |
-| POST | `/api/query` | 问答：`{question, collection_ids?, doc_types?, top_k?}` → `{answer, sources, query_id}` |
+| POST | `/api/query` | 问答：`{question, collection_ids?, doc_types?, top_k?, hybrid?, rerank?, mmr?}` → `{answer, sources, query_id}` |
+| POST | `/api/query/stream` | **流式问答（SSE）**：`sources` → `delta`×N → `done`；拒答只发 `refused` + `done` |
+| GET | `/api/search` | **召回调试**：只检索不调 LLM，返回相似度 / 重排分 / 命中路径（`via`）/ hybrid 标记 |
+| GET | `/api/documents/{id}/chunks` | 切片预览（序号 / 字数 / 是否向量化 / 正文） |
+| POST | `/api/documents/upload` · `/upload-zip` | 上传单文件 / 批量导入（≤50 文件，只认 md/txt/pdf/docx） |
+| POST | `/api/documents/{id}/process` | 幂等重建切片（**走增量：只重嵌变化过的块**） |
+| GET | `/api/documents/{id}/versions` · `/versions/{n}` | **版本历史** / 某版本正文 |
+| POST | `/api/documents/{id}/versions/{n}/restore` | 回滚到某版本（覆盖正文 + 重建切片 + 新增 restore 快照） |
 
 ### 响应与错误约定
 
@@ -336,17 +350,40 @@ ZebraRAG/
 
 ### 🔍 RAG 智能问答
 
-- 向量相似度检索（pgvector）
-- 上下文组装与 LLM 生成
-- 查询历史记录
-- 支持集合和文档类型过滤
+完整链路（全部实测）：
 
-### 🧠 智能分块
+```
+切片（StructureChunker） → 真 embedding（text-embedding-v4，1536 维，显式传 dimensions）
+  → 混合检索（向量 + pg_trgm，加权 RRF） → rerank（gte-rerank-v2）
+  → 阈值过滤（0.45）→ MD5 去重 → 《标题》+[n] 组上下文
+  → glm-5.2 生成（要求每条结论标 [n]）→ 流式 / 非流式两条出口
+```
 
-- 句子边界分块（保持语义完整），边界只在块内回看，**单块长度严格 ≤ `chunk_size`**
-- Markdown 专用分块（识别标题、代码块）
-- 可配置分块大小和重叠度；`chunk_overlap=0` 表示不重叠，原样生效
-- 空 / 纯空白正文不产出任何分块，不会把 `content=""` 的空块写进库
+- 上下文重复内容按 MD5 去重，出处带 `title` / `collection_id` / `chunk_index` / `score`
+- 支持集合、文档类型过滤；集合级权限在 `scope.py` 统一拦截
+- 查询历史落 `query_history`
+
+### 🧠 结构化分块（`app/core/rag/chunking.py`）
+
+- **按标题层级切**（`# / ## / ###`），每个块记 `heading_path`
+- **代码块、表格整块不拆** —— 拆开会把命令拆成两半，检索到也没法照做
+- 超长段落才按 `chunk_size` 切，切点优先落在段落边界
+- 空 / 纯空白正文不产出任何分块
+
+### ♻️ 增量索引
+
+按 `content` 精确匹配复用已有块，只嵌新增/变化的。日志：
+
+```
+文档 14 增量索引：共 4 块，复用 3，新嵌入 1，删除 0
+```
+
+改一个错字那一块仍要重嵌（向量确实变了），但其余块不再重复付费。
+
+### 🕰️ 版本历史（`document_versions`）
+
+每次写入存全量快照（标题/正文/类型/状态/标签/集合）。**首次改动前先补一份 `backfill` 快照** ——
+否则第一个版本存的是改后内容，旧内容永久消失。回滚会重建切片（走增量，切回旧内容时零嵌入）。
 
 ---
 
@@ -389,7 +426,19 @@ collection_id: 集合 ID
 content: 分块内容
 chunk_index: 分块顺序
 embedding: Vector(1536)  # pgvector 向量列
-chunk_metadata: 元数据（JSON）
+chunk_metadata: 元数据（JSON，含 heading_path）
+```
+
+索引：`embedding` 走 pgvector（余弦），`content` 上另建 `gin (content gin_trgm_ops)` 供关键词路使用。
+
+#### DocumentVersion（版本快照）
+```python
+doc_id: 文档 ID
+version: 版本号（与 doc_id 唯一）
+source: create / update / backfill / restore
+change_note: 变更说明（如「正文 381→419 字」）
+title / content / doc_type / status / severity / tags / collection_id: 全量快照
+created_by / created_at
 ```
 
 #### QueryHistory（查询历史）
@@ -572,7 +621,7 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 - 生产环境请修改 `.env` 文件中的敏感信息（API 密钥、数据库密码等）
 - 腾讯 CodingPlan API 需要有效的 API Key
 - 所有 API 请求需通过 ZebraGateway，请求头包含 `X-User-Id` 和 `X-User-Name`
-- 默认嵌入向量维度：1536（glm-5 模型）
+- 默认嵌入向量维度：1536（`text-embedding-v4`，请求里显式传 `dimensions`；百炼 v4 默认是 1024，不显式指定会写不进 `vector(1536)`)
 
 ---
 
@@ -618,15 +667,26 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 
 ## 🧪 测试与质量现状
 
-- **无自动化测试**。
-- 管道可用性靠手工验证：上传文档 → 看 chunk 数 → 提问 → 检查答案里是否带出处。
+- **75 个单测通过**（`pytest`，建独立 `zebra_rag_test` 库 + 确定性替身向量）
+- **端到端评测**：`ZebraAgent/deploy/scripts/kb_corpus.py` 灌 23 篇语料，`kb-eval.py --run` 跑 64 用例
+
+| 配置 | Recall@5 | MRR@5 | 拒答 | 误拒 | 引用 |
+|---|---|---|---|---|---|
+| 纯向量 | 98.0% | 0.913 | 100% | 6.0% | 94.0% |
+| 混合检索（RRF） | 100% | 0.922 | 100% | 0% | 100% |
+| **+ rerank** | **100%** | **0.967** | 100% | 0% | 100% |
+| + MMR（默认关） | 98.0% | 0.957 | 100% | 0% | 100% |
+
+口径：拒答判定只看答案**开头 120 字**（模型常先声明「没有资料」再补相邻内容，按全文子串判会算成漏拒）。
 
 ## ⚠️ 已知限制
 
-- **未接入网关 / MCP**：网关 `/rag/query` 404，小马无法调用（最大的缺口）。
-- **embedding 依赖外部模型额度**：额度用尽时入库静默失败，只体现在日志。
-- **无重排（rerank）**：召回质量靠 top-k 和分块策略。
-- **没有增量索引**：文档改了要整篇重入库。
+- **MMR 默认关闭**：开启后 top5 覆盖文档数 2.42→2.75，但 Recall 100%→98%、MRR 0.967→0.957（「发版后怎么退回上一版」目标文档掉出 top5）。需要时按请求传 `mmr=true`。
+- **流式问答不落 usage**：token 与费用统计只覆盖一次性接口，需读 `stream_options.include_usage` 尾包。
+- **版本历史无保留策略**：`document_versions` 会无限增长，待补「保留最近 N 版」。
+- **`status` 枚举未统一**：库里仍有 `processed`，与 schema 的 `draft|published|archived` 不一致（前端已兼容）。
+- **ZIP 导入不展开嵌套目录、不去重**：同一文件导两次就是两篇。
+- **embedding 失败会冒泡**（不再零向量兜底），但入库失败后需要人工重跑 `process`。
 
 ---
 
