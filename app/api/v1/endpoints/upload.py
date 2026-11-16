@@ -19,11 +19,22 @@ from app.api.v1.scope import ensure_collection_allowed
 from app.core.rag.pipeline import rag_pipeline
 from app.db.session import get_async_db
 from app.models import Collection, Document
+from app.api.v1.feature_gate import require_rag_enabled
 from app.schemas import ResponseModel
 
 router = APIRouter()
 
-MAX_BYTES = 20 * 1024 * 1024  # 20MB
+MAX_BYTES = 20 * 1024 * 1024  # 默认 20MB，实际值走配置（platform_config 的 rag.upload.max_mb）
+
+
+def max_bytes() -> int:
+    from app.core.config import get_settings
+    return int(get_settings().UPLOAD_MAX_MB) * 1024 * 1024
+
+
+def max_zip_entries() -> int:
+    from app.core.config import get_settings
+    return int(get_settings().UPLOAD_MAX_ZIP_ENTRIES)
 ALLOWED_EXT = {".md", ".markdown", ".txt", ".pdf", ".docx"}
 
 
@@ -89,6 +100,8 @@ async def upload_document(
     status: str = Form("processed"),  # 兼容旧调用，实际入库后统一为 processed
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
+
+    require_rag_enabled()
     """上传并立即切片入库。返回新文档 doc_id 与切片数。"""
     ensure_collection_allowed(request, collection_id)
 

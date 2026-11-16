@@ -30,6 +30,14 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     logger.info(f"✅ 配置加载完成 - Provider: {settings.LLM_PROVIDER}, Model: {settings.LLM_MODEL}")
 
+    # 平台配置热加载：拉一次 + 起后台线程（30s）。拉不到不阻塞启动，继续用文件/环境变量。
+    from app.core.config import start_remote_config
+    from app.core import remote_config
+    start_remote_config()
+    snap = remote_config.snapshot()
+    logger.info("⚙️ 平台配置：source=%s version=%s %s", snap["source"], snap["version"],
+                f"（{snap['last_error']}）" if snap.get("last_error") else "")
+
     # 创建数据库表
     async with async_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -97,8 +105,20 @@ async def root():
 
 @app.get("/health")
 async def health():
-    """健康检查端点"""
-    return {"status": "ok"}
+    """健康检查端点。
+
+    带上平台配置的生效状态：页面/排障时能一眼看出「服务到底用的是文件还是平台配置、
+    拉到哪个版本」。没有这两个字段时，「改了没生效」只能靠猜。
+    """
+    from app.core import remote_config
+    snap = remote_config.snapshot()
+    return {
+        "status": "ok",
+        "config_source": snap["source"],      # platform / file
+        "config_version": snap["version"],
+        "config_last_ok": snap["last_ok"],
+        "config_error": snap["last_error"] or None,
+    }
 
 
 # 导入并注册API路由

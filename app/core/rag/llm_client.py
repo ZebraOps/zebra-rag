@@ -16,11 +16,8 @@ class TencentLLMClient:
 
     def __init__(self):
         settings = get_settings()
-        self.api_key = settings.OPENAI_API_KEY
-        self.api_endpoint = settings.LLM_API_ENDPOINT
-        self.model = settings.LLM_MODEL
-        self.temperature = settings.LLM_TEMPERATURE
-        self.max_tokens = settings.LLM_MAX_TOKENS
+        # 不缓存这几个值：平台配置热加载改的是 Settings 单例的字段，
+        # 在 __init__ 里存一份会让「改了没生效」（单例变了、客户端还是老值）。
 
     async def chat_completion(
         self,
@@ -41,19 +38,20 @@ class TencentLLMClient:
         Returns:
             生成的文本
         """
-        temperature = temperature or self.temperature
-        max_tokens = max_tokens or self.max_tokens
+        s = get_settings()      # 每次调用现读，热加载才生效
+        temperature = temperature if temperature is not None else s.LLM_TEMPERATURE
+        max_tokens = max_tokens or s.LLM_MAX_TOKENS
 
         try:
             async with httpx.AsyncClient(timeout=120.0) as client:
                 response = await client.post(
-                    f"{self.api_endpoint}/v1/chat/completions",
+                    f"{s.LLM_API_ENDPOINT}/v1/chat/completions",
                     headers={
-                        "Authorization": f"Bearer {self.api_key}",
+                        "Authorization": f"Bearer {s.OPENAI_API_KEY}",
                         "Content-Type": "application/json"
                     },
                     json={
-                        "model": self.model,
+                        "model": s.LLM_MODEL,
                         "messages": messages,
                         "temperature": temperature,
                         "max_tokens": max_tokens,

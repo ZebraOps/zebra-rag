@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.responses import error_response
 from app.db.session import get_async_db
 from app.schemas import ResponseModel, QueryRequest, QueryResponse
+from app.api.v1.feature_gate import require_rag_enabled
 from app.api.v1.scope import collection_scope
 from app.core.rag.pipeline import rag_pipeline
 from app.core.rag.retrieval import EmbeddingDimensionError
@@ -30,6 +31,9 @@ async def rag_query(
     4. LLM生成答案
     5. 保存查询历史
     """
+    # 功能开关：关掉知识库后，问答入口直接 503（页面藏起来不等于关掉，MCP/curl 还会调）
+    require_rag_enabled()
+
     # 集合级作用域：检索只能落在自己被分配的集合里。
     # 请求指定的 collection_ids 与授权取交集；交集为空就直接 403，
     # 不能静默返回空答案——那会让人以为「知识库里没有相关内容」。

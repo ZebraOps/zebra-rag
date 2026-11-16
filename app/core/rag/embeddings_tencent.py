@@ -16,13 +16,8 @@ class TencentEmbeddingService:
     """腾讯CodingPlan嵌入服务"""
 
     def __init__(self):
-        settings = get_settings()
-        self.api_key = settings.OPENAI_API_KEY
-        self.api_base = settings.OPENAI_API_BASE
-        self.model = settings.EMBEDDING_MODEL
-        self.batch_size = settings.EMBEDDING_BATCH_SIZE
-        # 维度必须和库里的 vector(N) 一致：百炼 v4 默认 1024，不传 dimensions 就写不进 1536 的列
-        self.dim = getattr(settings, "EMBEDDING_DIM", 0) or 0
+        # 只存批次大小；地址/模型/key 在每次请求时现读（平台配置热加载要能生效）
+        self.batch_size = get_settings().EMBEDDING_BATCH_SIZE
 
     async def embed_text(self, text: str) -> List[float]:
         """
@@ -48,6 +43,10 @@ class TencentEmbeddingService:
         Returns:
             嵌入向量列表
         """
+        s = get_settings()          # 每批读一次：改了平台配置下一批就用新值
+        api_key, api_base, model = s.OPENAI_API_KEY, s.OPENAI_API_BASE, s.EMBEDDING_MODEL
+        dim = getattr(s, "EMBEDDING_DIM", 0) or 0
+
         if batch_size is None:
             batch_size = self.batch_size
 
@@ -61,15 +60,15 @@ class TencentEmbeddingService:
                 try:
                     # 调用腾讯API
                     response = await client.post(
-                        f"{self.api_base}/embeddings",
+                        f"{api_base}/embeddings",
                         headers={
-                            "Authorization": f"Bearer {self.api_key}",
+                            "Authorization": f"Bearer {api_key}",
                             "Content-Type": "application/json"
                         },
                         json={
-                            "model": self.model,
+                            "model": model,
                             "input": batch,
-                            **({"dimensions": self.dim} if self.dim else {})
+                            **({"dimensions": dim} if dim else {})
                         }
                     )
 

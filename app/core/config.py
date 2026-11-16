@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP: int = Field(default=50)
     TOP_K: int = Field(default=10)
 
+    # 上传限额：原来硬编码在 endpoints/upload.py 与 chunks.py 的常量里，改要动代码
+    UPLOAD_MAX_MB: int = Field(default=20)
+    UPLOAD_MAX_ZIP_ENTRIES: int = Field(default=50)
+    FEATURE_RAG_ENABLED: bool = Field(default=True)
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
@@ -122,8 +127,18 @@ settings: Optional[Settings] = None
 
 
 def get_settings() -> Settings:
-    """获取配置实例"""
+    """获取配置实例。
+
+    单例是有意的：热加载是在这个实例上**改字段**（见 remote_config），
+    重建实例会让已经持有引用的调用方继续用旧值。
+    """
     global settings
     if settings is None:
         settings = Settings()
     return settings
+
+
+def start_remote_config() -> None:
+    """启动平台配置热加载（幂等）。main.py 的 startup 里调一次。"""
+    from app.core import remote_config
+    remote_config.start()

@@ -14,15 +14,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.scope import ensure_collection_allowed
-from app.api.v1.endpoints.upload import ALLOWED_EXT, MAX_BYTES, _ext, extract_text
+from app.api.v1.endpoints.upload import ALLOWED_EXT, _ext, extract_text, max_bytes, max_zip_entries
 from app.core.rag.pipeline import rag_pipeline
 from app.db.session import get_async_db
 from app.models import Chunk, Collection, Document
+from app.api.v1.feature_gate import require_rag_enabled
 from app.schemas import ResponseModel
 
 router = APIRouter()
-
-MAX_ZIP_ENTRIES = 50          # 一次最多 50 个文件，避免一次上传几百个把 embedding 打爆
 
 
 @router.get("/documents/{doc_id}/chunks", response_model=ResponseModel[List[Dict[str, Any]]])
@@ -92,6 +91,8 @@ async def upload_zip(
     doc_type: str = Form("sop"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
+
+    require_rag_enabled()
     """把一个 zip 里的文档批量导入（只认 md/txt/pdf/docx）。
 
     每个文件独立成败：一个坏文件不应该让整批失败，所以逐条返回结果。
@@ -101,7 +102,7 @@ async def upload_zip(
         raise HTTPException(status_code=404, detail="集合不存在")
 
     raw = await file.read()
-    if len(raw) > MAX_BYTES:
+    if len(raw) > max_bytes():
         raise HTTPException(status_code=413, detail=f"压缩包超过 {MAX_BYTES // 1024 // 1024}MB")
 
     try:
@@ -118,8 +119,8 @@ async def upload_zip(
     if not names:
         raise HTTPException(status_code=400,
                             detail=f"压缩包里没有可导入的文件（支持 {', '.join(sorted(ALLOWED_EXT))}）")
-    if len(names) > MAX_ZIP_ENTRIES:
-        raise HTTPException(status_code=400, detail=f"一次最多导入 {MAX_ZIP_ENTRIES} 个文件（本次 {len(names)} 个）")
+    if len(names) > max_zip_entries():
+        raise HTTPException(status_code=400, detail=f"一次最多导入 {max_zip_entries()} 个文件（本次 {len(names)} 个）")
 
     results: List[Dict[str, Any]] = []
     ok = chunk_total = 0
