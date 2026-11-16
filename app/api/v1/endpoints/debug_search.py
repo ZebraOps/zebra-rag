@@ -32,9 +32,14 @@ async def debug_search(
     collection_id: Optional[int] = Query(None),
     doc_type: Optional[str] = Query(None),
     top_k: int = Query(10, ge=1, le=20),
+    hybrid: bool = Query(True, description="混合检索（向量+关键词）；false 只看纯向量，用于对照"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
-    """只召回、不生成：返回每个命中块的相似度与出处信息。"""
+    """只召回、不生成：返回每个命中块的相似度、命中来源与出处信息。
+
+    `hybrid=false` 是刻意留的对照开关：排查「是不是关键词路把结果带偏了」时，
+    两边的命中列表一比就清楚，不用改配置重启服务。
+    """
     # 集合作用域：与问答一致，受限账号只能在自己被分配的集合里召回
     restrict, allowed = collection_scope(request)
     collection_ids = [collection_id] if collection_id else None
@@ -50,13 +55,24 @@ async def debug_search(
     started = time.perf_counter()
     try:
         vector = await get_embedding_service().embed_query(q)
-        hits = await get_retrieval_service().search_with_scores(
-            vector,
-            collection_ids=collection_ids,
-            doc_types=[doc_type] if doc_type else None,
-            top_k=top_k,
-            db=db,
-        )
+        if hybrid:
+            from app.core.rag.hybrid import hybrid_search
+            fused = await hybrid_search(q, vector, collection_ids,
+                                        [doc_type] if doc_type else None, top_k, db)
+            hits = [(c, m.get("score") or 0.0) for c, m in fused]
+            metas = {c.chunk_id: m for c, m in fused}
+        else:
+            hits = await get_retrieval_service().search_with_scores(
+                vector,
+                collection_ids=collection_ids,
+                doc_types=[doc_type] if doc_type else None,
+                top_k=top_k,
+                db=db,
+            )
+            # 纯向量对照：分数按余弦相似度算，meta 里标明来源为 vector
+            hits = [(c, round(max(0.0, 1.0 - dist), 4)) for c, dist in hits]
+            metas = {c.chunk_id: {"score": sc, "via": "vector", "vector_sim": sc,
+                                  "keyword_sim": None} for c, sc in hits}
     except EmbeddingDimensionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -71,17 +87,23 @@ async def debug_search(
             "question": q,
             "took_ms": round((time.perf_counter() - started) * 1000, 1),
             "top_k": top_k,
+            "hybrid": hybrid,
             "hits": [
                 {
                     "doc_id": chunk.doc_id,
                     "title": titles.get(chunk.doc_id, f"文档 {chunk.doc_id}"),
                     "collection_id": chunk.collection_id,
                     "chunk_index": chunk.chunk_index,
-                    "score": round(max(0.0, 1.0 - dist), 4),   # 余弦相似度，越大越像
+                    "score": round(float(score), 4),          # 展示分：向量相似度，或仅关键词命中时的 trigram 分
+                    "via": (metas.get(chunk.chunk_id) or {}).get("via"),
+                    "vector_sim": (metas.get(chunk.chunk_id) or {}).get("vector_sim"),
+                    "keyword_sim": (metas.get(chunk.chunk_id) or {}).get("keyword_sim"),
+                    "rrf_score": (metas.get(chunk.chunk_id) or {}).get("rrf_score"),
+                    "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
                     "chars": len(chunk.content or ""),
                     "preview": (chunk.content or "")[:160],
                 }
-                for chunk, dist in hits
+                for chunk, score in hits
             ],
         },
         message=f"命中 {len(hits)} 条",

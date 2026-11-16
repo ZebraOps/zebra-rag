@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     EMBEDDING_DIM: int = Field(default=1536)
     # 相似度下限：低于它的片段不进上下文；全部低于它就直接拒答，不调模型
     MIN_SCORE: float = Field(default=0.45)
+    # 混合检索（向量 + pg_trgm 关键词，RRF 融合）：专有名词/错误码靠这一路
+    HYBRID_ENABLED: bool = Field(default=True)
 
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)

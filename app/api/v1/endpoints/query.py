@@ -63,6 +63,7 @@ async def rag_query(
             user_id=int(user_id) if user_id else None,
             top_k=data.top_k,
             min_score=data.min_score,
+            hybrid=data.hybrid,
             db=db
         )
     except EmbeddingDimensionError as exc:

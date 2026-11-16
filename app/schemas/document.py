@@ -104,6 +104,8 @@ class QueryRequest(BaseModel):
     # 相似度下限覆盖：不传就用服务端配置（MIN_SCORE）。
     # 留这个口子是给「调阈值」和评测用的 —— 同一套问题跑 0 / 0.45 / 0.55 才能看出差多少。
     min_score: Optional[float] = Field(None, ge=0.0, le=1.0)
+    # 混合检索开关覆盖：不传就用服务端配置。留这个口子是给评测做「纯向量 vs 混合」对照的
+    hybrid: Optional[bool] = None
 
 
 class QueryResponse(BaseModel):

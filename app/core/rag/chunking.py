@@ -1,195 +1,248 @@
 """
-文本分块策略
-将长文档分割为适合嵌入的小块
+文本分块策略：按文档结构切，而不是按字符数一刀切。
+
+为什么重写：原来的做法先把全文 `re.sub(r'\\s+', ' ', text)` 拍平，再按字符窗口硬切 ——
+Markdown 的标题层级、段落、代码块、表格全丢了。后果：
+- 一条操作步骤被从中间切断，检索命中后半段却没有前提；
+- YAML / shell 代码块被切成两半，模型拿到半截命令；
+- 块里没有「这属于哪一节」的信息，问「执行步骤」和问「验证方式」召回的是同一段。
+
+现在的规则（按优先级）：
+1. 代码块（``` / ~~~）和表格（`|` 开头的连续行）是**原子单元**，绝不切开；
+2. 先按 Markdown 标题切成小节，小节内按空行切段落；
+3. 段落仍超长才按句子打包，块之间带 ``chunk_overlap`` 的句子级重叠；
+4. 每块前面加「标题路径」前缀（`重启服务 SOP > 执行步骤`），并写进 metadata。
+   前缀参与嵌入，等于给这块加了主题标签 —— 查「重启步骤」时标题就能命中。
 """
-from typing import List, Optional
+from __future__ import annotations
+
 import re
+from typing import List, Optional
 
 from app.core.config import get_settings
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_FENCE_RE = re.compile(r"^\s*(```|~~~)")
+_SENT_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])\s*")
 
-class TextChunker:
-    """文本分块器"""
 
-    def __init__(
-        self,
-        chunk_size: int = None,
-        chunk_overlap: int = None
-    ):
+def _normalize(text: str) -> str:
+    """只做不破坏结构的归一化：统一换行、去行尾空白、压缩连续空行。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "\n".join(line.rstrip() for line in text.split("\n"))
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _is_table_line(line: str) -> bool:
+    return line.lstrip().startswith("|")
+
+
+class StructureChunker:
+    """按 Markdown 结构分块；没有标题的纯文本退化为「段落优先」的分块。"""
+
+    def __init__(self, chunk_size: Optional[int] = None, chunk_overlap: Optional[int] = None):
         settings = get_settings()
-        # 必须用 is None 判断：0 是合法取值（「不要重叠」「不额外留白」），
-        # 原来的 `chunk_overlap or settings.CHUNK_OVERLAP` 把 0 当成「没传」，
-        # 显式传 chunk_overlap=0 会被静默替换成默认值 50。
+        # 必须用 is None 判断：0 是合法取值（「不要重叠」）
         self.chunk_size = settings.CHUNK_SIZE if chunk_size is None else chunk_size
         self.chunk_overlap = settings.CHUNK_OVERLAP if chunk_overlap is None else chunk_overlap
-
         if self.chunk_size < 1:
             raise ValueError("chunk_size 必须 >= 1")
         if self.chunk_overlap < 0:
             raise ValueError("chunk_overlap 不能为负数")
 
-    def chunk_text(
-        self,
-        text: str,
-        metadata: Optional[dict] = None
-    ) -> List[dict]:
-        """
-        智能文本分块
-
-        Args:
-            text: 输入文本
-            metadata: 元数据（可选）
-
-        Returns:
-            分块列表，每个分块包含：
-            - content: 分块内容
-            - chunk_index: 分块序号
-            - metadata: 元数据
-        """
-        # 预处理：去除多余空格
-        text = re.sub(r'\s+', ' ', text).strip()
-
-        # 空 / 纯空白内容必须产出 0 块。原来的写法会让空串走「短文本」分支，
-        # 返回一个 content=="" 的块，被 process_document 原样写进 chunks 表，
-        # 检索时白占名额、还会把空内容拼进 LLM 上下文。
+    # ---------------- 对外 ----------------
+    def chunk_text(self, text: str, metadata: Optional[dict] = None) -> List[dict]:
+        base_meta = dict(metadata or {})
+        text = _normalize(text)
         if not text:
+            # 空内容必须产出 0 块：写一块空内容进去会白占 top_k，还会把空白拼进上下文
             return []
 
-        # 如果文本较短，直接返回
-        if len(text) <= self.chunk_size:
-            return [{
-                "content": text,
-                "chunk_index": 0,
-                "metadata": metadata or {}
-            }]
-
-        chunks = []
-        start = 0
-        chunk_index = 0
-
-        while start < len(text):
-            # 计算分块结束位置
-            end = start + self.chunk_size
-
-            ended = end >= len(text)
-            if ended:
-                # 最后一块直接吃到结尾：加了重叠之后收尾位置会比原文末尾早 overlap 个字符，
-                # 不特判就会多出一块「整块都是重叠」的尾巴，检索时白占名额。
-                end = len(text)
-            else:
-                # 在当前块内往前找最近的句子结束符（不越过 chunk_size）
-                boundary = self._find_sentence_boundary(text, start, end)
-                if boundary:
-                    end = boundary
-
-            # 提取分块内容
-            chunk_content = text[start:end].strip()
-
-            if chunk_content:
+        sections = self._split_sections(text)
+        chunks: List[dict] = []
+        for heading_path, body in sections:
+            for piece in self._pack(body, heading_path):
                 chunks.append({
-                    "content": chunk_content,
-                    "chunk_index": chunk_index,
-                    "metadata": metadata or {}
+                    "content": piece["content"],
+                    "chunk_index": len(chunks),
+                    "metadata": {
+                        **base_meta,
+                        "heading_path": heading_path,
+                        "heading": heading_path.split(" > ")[-1] if heading_path else "",
+                    },
                 })
-                chunk_index += 1
-
-            # 下一块的起始位置（考虑重叠）
-            # 原来的写法是 start = end - overlap 后面紧跟 if start < end: start = end，
-            # 因为 overlap > 0 时 start 恒小于 end，重叠每次都被抹掉 → 分块之间一个字符都不共享。
-            # 这里改成：重叠生效，但必须保证向前推进，否则 overlap >= chunk_size 时会死循环。
-            # 注意：要用边界调整之后的 end 判断，不能用循环开头那个 ended，
-            # 否则「句子边界把 end 推到了末尾」的情况仍会多出一块纯重叠尾巴。
-            if end >= len(text):
-                break
-            next_start = end - self.chunk_overlap
-            start = next_start if next_start > start else end
-
         return chunks
-
-    def _find_sentence_boundary(self, text: str, start: int, end: int) -> Optional[int]:
-        """
-        在当前块内查找句子边界
-
-        原实现是从 ``start + chunk_size`` **向后**再找 50 个字符，切点可以落在
-        chunk_size 之外，单块最长能到 chunk_size + 50 —— 配了分块大小却等于没上限。
-        现在只在 ``[start, end)`` 这一段里从后往前找，切点必然 <= chunk_size。
-
-        Args:
-            text: 文本
-            start: 块起始位置
-            end: 块的理论结束位置（start + chunk_size）
-
-        Returns:
-            边界位置（含句子结束符）；不采用时返回 None（调用方按 end 硬切）
-        """
-        window = text[start:end]
-        boundary = None
-        for match in re.finditer(r'[。！？\n]', window):
-            boundary = match.end()
-
-        if boundary is None:
-            return None
-
-        # 边界落在块的前半段时不采用：一句话很短、后面是很长的无标点文本时，
-        # 会在开头切出大量一两个字的碎块，比硬切更难检索。
-        if boundary < len(window) * 0.5:
-            return None
-
-        return start + boundary
 
     def chunk_markdown(self, markdown_text: str) -> List[dict]:
+        """兼容旧接口：Markdown 走同一套结构分块。"""
+        return self.chunk_text(markdown_text)
+
+    # ---------------- 结构解析 ----------------
+    def _split_sections(self, text: str) -> List[tuple[str, List[str]]]:
+        """按标题切小节，返回 [(标题路径, 行列表)]。
+
+        代码块内的 `# 注释` 不是标题 —— 所以在围栏打开期间不识别标题。
         """
-        Markdown文档专用分块策略
+        sections: List[tuple[str, List[str]]] = []
+        stack: List[tuple[int, str]] = []          # (level, title)
+        buf: List[str] = []
+        in_fence = False
 
-        Args:
-            markdown_text: Markdown文本
+        def flush() -> None:
+            nonlocal buf
+            if any(line.strip() for line in buf):
+                sections.append((" > ".join(t for _, t in stack), buf))
+            buf = []
 
-        Returns:
-            分块列表
-        """
-        # 按标题分割
-        sections = re.split(r'\n(?=#+)', markdown_text)
+        for line in text.split("\n"):
+            if _FENCE_RE.match(line):
+                in_fence = not in_fence
+                buf.append(line)
+                continue
+            m = None if in_fence else _HEADING_RE.match(line)
+            if m:
+                flush()
+                level = len(m.group(1))
+                title = m.group(2).strip()
+                while stack and stack[-1][0] >= level:
+                    stack.pop()
+                stack.append((level, title))
+                buf.append(line)          # 标题本身留在正文里，便于人读
+                continue
+            buf.append(line)
+        flush()
+        return sections
 
-        chunks = []
-        chunk_index = 0
+    # ---------------- 打包 ----------------
+    def _atomic_blocks(self, lines: List[str]) -> List[str]:
+        """把行切成「不可再分」的单元：代码块整块、表格整块、普通段落整段。"""
+        blocks: List[str] = []
+        cur: List[str] = []
+        in_fence = False
+        table_mode = False
 
-        for section in sections:
-            section = section.strip()
-            if not section:
+        def push() -> None:
+            nonlocal cur
+            if cur:
+                blocks.append("\n".join(cur).strip("\n"))
+            cur = []
+
+        for line in lines:
+            fence = _FENCE_RE.match(line)
+            if fence and not in_fence:
+                push()                          # 围栏前的段落先收
+                in_fence, table_mode = True, False
+                cur.append(line)
+                continue
+            if fence and in_fence:
+                cur.append(line)                # 围栏闭合 → 整块代码收掉
+                in_fence = False
+                push()
+                continue
+            if in_fence:
+                cur.append(line)
                 continue
 
-            # 提取标题作为元数据
-            title_match = re.match(r'^#+\s*(.+)', section)
-            title = title_match.group(1) if title_match else "未命名章节"
+            if _is_table_line(line):
+                if not table_mode:
+                    push()
+                    table_mode = True
+                cur.append(line)
+                continue
+            if table_mode:
+                table_mode = False
+                push()                          # 表格结束，下面的行重新按段落处理
 
-            # 如果章节过长，进一步分块
-            if len(section) > self.chunk_size:
-                section_chunks = self.chunk_text(
-                    section,
-                    metadata={"section": title}
-                )
-                for chunk in section_chunks:
-                    chunk["chunk_index"] = chunk_index
-                    chunks.append(chunk)
-                    chunk_index += 1
-            else:
-                chunks.append({
-                    "content": section,
-                    "chunk_index": chunk_index,
-                    "metadata": {"section": title}
-                })
-                chunk_index += 1
+            if not line.strip():
+                push()                          # 空行 = 段落边界
+                continue
+            cur.append(line)
+        push()
+        return [b for b in blocks if b.strip()]
 
-        return chunks
+    def _pack(self, lines: List[str], heading_path: str) -> List[dict]:
+        """把一节的原子块打包成 <= chunk_size 的块。"""
+        prefix = f"《{heading_path}》\n" if heading_path else ""
+        budget = max(self.chunk_size - len(prefix), 80)   # 前缀占位，别把正文挤没
+
+        blocks = self._atomic_blocks(lines)
+        # 只有标题行、没有正文的小节（父标题）不产块：那种块全是「## 步骤」四个字，
+        # 嵌入出来什么都代表不了，只会白占召回名额
+        if all(
+            _HEADING_RE.match(b.splitlines()[0]) and len(b.strip().splitlines()) <= 1
+            for b in blocks
+        ):
+            return []
+        out: List[dict] = []
+        buf: List[str] = []
+        buf_len = 0
+
+        def emit() -> None:
+            nonlocal buf, buf_len
+            if buf:
+                body = "\n\n".join(buf).strip()
+                if body:
+                    out.append({"content": prefix + body})
+            buf, buf_len = [], 0
+
+        for block in blocks:
+            if len(block) > budget:
+                # 单块就超预算：代码块 / 表格整块保留（切开只会更难用），
+                # 普通长段落按句子再打包
+                emit()
+                if block.lstrip().startswith(("```", "~~~")) or _is_table_line(block.split("\n")[0]):
+                    out.append({"content": prefix + block})
+                else:
+                    for piece in self._split_long(block, budget):
+                        out.append({"content": prefix + piece})
+                continue
+
+            if buf_len + len(block) + (2 if buf else 0) > budget:
+                emit()
+            buf.append(block)
+            buf_len += len(block) + (2 if len(buf) > 1 else 0)
+
+        emit()
+        return out
+
+    def _split_long(self, text: str, budget: int) -> List[str]:
+        """普通长段落按句子打包，块之间带句子级重叠。"""
+        sentences = [s for s in _SENT_SPLIT_RE.split(text) if s.strip()]
+        if len(sentences) <= 1:
+            return [text[i:i + budget] for i in range(0, len(text), budget)]
+
+        pieces: List[str] = []
+        cur: List[str] = []
+        cur_len = 0
+        for sent in sentences:
+            if cur_len + len(sent) > budget and cur:
+                pieces.append("".join(cur).strip())
+                # 重叠：把上一块最后 1~2 句带进下一块（不超过 overlap 预算）
+                overlap: List[str] = []
+                olen = 0
+                for prev in reversed(cur):
+                    if olen + len(prev) > self.chunk_overlap:
+                        break
+                    overlap.insert(0, prev)
+                    olen += len(prev)
+                cur, cur_len = overlap, olen
+            cur.append(sent)
+            cur_len += len(sent)
+        if cur:
+            pieces.append("".join(cur).strip())
+        return [p for p in pieces if p]
 
 
-# 全局分块器实例（延迟初始化）
-_text_chunker: Optional[TextChunker] = None
+# 兼容旧名字：pipeline 里 import 的是 TextChunker
+TextChunker = StructureChunker
+
+_text_chunker: Optional[StructureChunker] = None
 
 
-def get_text_chunker() -> TextChunker:
+def get_text_chunker() -> StructureChunker:
     """获取分块器单例"""
     global _text_chunker
     if _text_chunker is None:
-        _text_chunker = TextChunker()
+        _text_chunker = StructureChunker()
     return _text_chunker

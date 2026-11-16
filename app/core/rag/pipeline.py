@@ -14,6 +14,10 @@ from app.core.rag.retrieval import get_retrieval_service
 from app.core.rag.llm_client import get_llm_client
 from app.core.config import get_settings
 
+# 关键词命中的最低可信度：trigram 相似度 0.15 大致等于「块里覆盖了查询的多数词条」，
+# 低于它就是零散字重合（只命中「怎么」「的」这类），不该进上下文。
+KEYWORD_MIN_SIM = 0.15
+
 
 class RAGPipeline:
     """RAG管道"""
@@ -135,6 +139,7 @@ class RAGPipeline:
         user_id: Optional[int] = None,
         top_k: Optional[int] = None,
         min_score: Optional[float] = None,
+        hybrid: Optional[bool] = None,
         db: AsyncSession = None
     ) -> dict:
         """
@@ -168,14 +173,36 @@ class RAGPipeline:
 
         # 2. 向量检索
         # 带分数的检索：出处要能显示「有多像」，否则调 top_k 只能凭感觉
-        hits = await get_retrieval_service().search_with_scores(
-            query_embedding,
-            collection_ids=collection_ids,
-            doc_types=doc_types,
-            top_k=top_k,
-            db=db
-        )
-        score_by_chunk = {c.chunk_id: max(0.0, 1.0 - dist) for c, dist in hits}
+        use_hybrid = getattr(settings, "HYBRID_ENABLED", True) if hybrid is None else hybrid
+        if use_hybrid:
+            # 混合检索：向量路靠语义，关键词路靠字面（OOMKilled / 5xx / zebra-api 这种词
+            # 在 embedding 里几乎没有权重），两路 RRF 融合
+            from app.core.rag.hybrid import hybrid_search
+            fused = await hybrid_search(question, query_embedding, collection_ids, doc_types, top_k, db)
+            hits = [(c, 1.0 - float(m.get("score") or 0.0)) for c, m in fused]
+            score_by_chunk = {c.chunk_id: float(m.get("score") or 0.0) for c, m in fused}
+            hit_via = {c.chunk_id: m.get("via") for c, m in fused}
+            # 拒答门控另算：融合后第一名往往是关键词命中块（trigram 分低），
+            # 拿它比阈值会把该答的问题判成拒答。是否「有相关内容」由向量分决定。
+            gate_score = max((float(m.get("max_vector_sim") or 0.0) for _, m in fused), default=0.0)
+            # 字面证据：命中 ≥2 个查询词条就认为「有相关内容」。
+            # 只靠向量分会把「LOGICAL_CLOCK 怎么配」判成无关（向量分 0.31 < 0.45），
+            # 而块里明明写着这两个词 —— 那是检索没命中，不是知识库没有。
+            gate_terms = max((int(m.get("max_matched_terms") or 0) for _, m in fused), default=0)
+            meta_by_chunk = {c.chunk_id: m for c, m in fused}
+        else:
+            hits = await get_retrieval_service().search_with_scores(
+                query_embedding,
+                collection_ids=collection_ids,
+                doc_types=doc_types,
+                top_k=top_k,
+                db=db
+            )
+            score_by_chunk = {c.chunk_id: max(0.0, 1.0 - dist) for c, dist in hits}
+            hit_via = {}
+            gate_score = max((sc for sc in score_by_chunk.values()), default=0.0)
+            gate_terms = 0
+            meta_by_chunk = {}
 
         # 2.5 阈值过滤 + 内容去重
         # 没有阈值时，「今天天气怎么样」也会拿到 0.37 的片段被当成资料硬答 ——
@@ -188,7 +215,16 @@ class RAGPipeline:
         seen_hashes: set[str] = set()
         for c, dist in hits:
             sc = max(0.0, 1.0 - dist)
-            if sc < min_score:
+            ok = sc >= min_score
+            if not ok:
+                # 混合检索下关键词命中的块向量分可能很低（trigram 0.15~0.35），
+                # 但它字面上确实含查询里的专有名词 —— 这类块要留下，否则关键词路白做。
+                m = meta_by_chunk.get(c.chunk_id) or {}
+                ok = (float(m.get("keyword_sim") or 0.0) >= KEYWORD_MIN_SIM
+                      # 命中 >=2 个词条，或命中了长标识符（CONCURRENTLY / LOGICAL_CLOCK 这类）
+                      or int(m.get("matched_terms") or 0) >= 2
+                      or bool(m.get("strong_term")))
+            if not ok:
                 continue
             # 同一份 SOP 的 v1/v2/v3 内容几乎一样：不去重就有 3 个名额被同一段占掉
             h = hashlib.md5(c.content.strip().encode("utf-8")).hexdigest()
@@ -197,8 +233,10 @@ class RAGPipeline:
             seen_hashes.add(h)
             kept.append((c, sc))
 
+        # 拒答条件只看 kept：块级规则里已经含「向量达标 或 命中 ≥2 个词条」，
+        # 能进 kept 就说明有证据；kept 为空才拒答（避免拿空上下文去问模型）
         if not kept:
-            best = max(score_by_chunk.values(), default=0.0)
+            best = max(gate_score, max(score_by_chunk.values(), default=0.0))
             answer = (
                 f"知识库里没有找到与「{question}」相关的内容。"
                 f"最相关片段的相似度只有 {best:.0%}（阈值 {min_score:.0%}）。"
@@ -263,6 +301,10 @@ class RAGPipeline:
                     "content": chunk.content[:200] + "...",
                     "chunk_index": chunk.chunk_index,
                     "score": round(score_by_chunk.get(chunk.chunk_id, 0.0), 4),
+                    # vector / keyword / both：判断「这条是靠语义还是靠字面命中的」
+                    "via": hit_via.get(chunk.chunk_id),
+                    # 块属于文档的哪一节（结构分块写进 metadata），出处能指出「在文档的哪一段」
+                    "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
                 }
                 for chunk in source_chunks
             ],
