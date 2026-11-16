@@ -215,6 +215,7 @@ async def hybrid_search(
     doc_types: Optional[List[str]],
     top_k: int,
     db: AsyncSession,
+    rerank_enabled: bool = True,
 ) -> List[tuple[Chunk, dict]]:
     """向量 + 关键词 → RRF。每块带 vector_sim / keyword_sim / via / rrf_score。
 
@@ -244,7 +245,10 @@ async def hybrid_search(
         for c in kw_hits
     }
 
-    fused, info = rrf_fuse(vector_hits, kw_hits, top_k, keywords=terms)
+    # 融合多取一些候选喂给 rerank：rerank 的价值就在于「把排在第 8、但真正相关的那条提上来」，
+    # 只给它 top_k 条等于让它只能微调
+    cand_n = max(top_k, min(20, top_k * 3)) if rerank_enabled else top_k
+    fused, info = rrf_fuse(vector_hits, kw_hits, cand_n, keywords=terms)
     # 拒答门控要用「向量看过的最好分数」，不能用融合后的第一名分数：
     # 融合之后第一名常常是关键词命中的块（trigram 分只有 0.1~0.3），
     # 拿它比 0.45 的阈值会把本来能答的问题判成「没有相关资料」（实测误拒率从 12.5% 涨到 18.8%）。
@@ -264,6 +268,25 @@ async def hybrid_search(
         meta["score"] = round(v, 4) if v is not None else round(k or 0.0, 4)
         out.append((chunk, meta))
         meta["max_vector_sim"] = round(max_vector_sim, 4)
+    # rerank：直接对已经组装好的 out 重排（早期版本在这里重建 fused，
+    # 结果 rerank 分和顺序都被后面的 return 丢掉了 —— 调用方看到的完全没变）。
+    # 失败就保持融合顺序：rerank 是增强，不是前置条件。
+    if rerank_enabled and out:
+        from app.core.config import get_settings
+        from app.core.rag.rerank import rerank as _rerank
+        st = get_settings()
+        ordered = await _rerank(
+            query, [c for c, _ in out], api_key=st.OPENAI_API_KEY,
+            model=getattr(st, "RERANK_MODEL", "gte-rerank-v2"),
+        )
+        if ordered:
+            score_by_id = {c.chunk_id: sc for c, sc in ordered}
+            for chunk, meta in out:
+                if chunk.chunk_id in score_by_id:
+                    meta["rerank_score"] = round(score_by_id[chunk.chunk_id], 4)
+            # 没被打分的（理论上不该有）排到最后，保持相对顺序
+            out = sorted(out, key=lambda pair: -score_by_id.get(pair[0].chunk_id, -1.0))[:top_k]
+
     max_terms = max(matched.values(), default=0)
     any_strong = any(strong.values())
     for _, meta in out:

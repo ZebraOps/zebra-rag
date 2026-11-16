@@ -106,6 +106,8 @@ class QueryRequest(BaseModel):
     min_score: Optional[float] = Field(None, ge=0.0, le=1.0)
     # 混合检索开关覆盖：不传就用服务端配置。留这个口子是给评测做「纯向量 vs 混合」对照的
     hybrid: Optional[bool] = None
+    # rerank 开关覆盖：不传用服务端配置（评测 A/B 用）
+    rerank: Optional[bool] = None
 
 
 class QueryResponse(BaseModel):

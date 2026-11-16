@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     MIN_SCORE: float = Field(default=0.45)
     # 混合检索（向量 + pg_trgm 关键词，RRF 融合）：专有名词/错误码靠这一路
     HYBRID_ENABLED: bool = Field(default=True)
+    # rerank：对融合后的候选重排（cross-encoder）。失败自动退回融合顺序
+    RERANK_ENABLED: bool = Field(default=True)
+    RERANK_MODEL: str = Field(default="gte-rerank-v2")
+    RERANK_CANDIDATES: int = Field(default=20)
 
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)

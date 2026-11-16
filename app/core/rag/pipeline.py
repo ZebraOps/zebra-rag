@@ -140,6 +140,7 @@ class RAGPipeline:
         top_k: Optional[int] = None,
         min_score: Optional[float] = None,
         hybrid: Optional[bool] = None,
+        rerank: Optional[bool] = None,
         db: AsyncSession = None
     ) -> dict:
         """
@@ -178,7 +179,9 @@ class RAGPipeline:
             # 混合检索：向量路靠语义，关键词路靠字面（OOMKilled / 5xx / zebra-api 这种词
             # 在 embedding 里几乎没有权重），两路 RRF 融合
             from app.core.rag.hybrid import hybrid_search
-            fused = await hybrid_search(question, query_embedding, collection_ids, doc_types, top_k, db)
+            use_rerank = getattr(settings, "RERANK_ENABLED", True) if rerank is None else rerank
+            fused = await hybrid_search(question, query_embedding, collection_ids, doc_types,
+                                        top_k, db, rerank_enabled=use_rerank)
             hits = [(c, 1.0 - float(m.get("score") or 0.0)) for c, m in fused]
             score_by_chunk = {c.chunk_id: float(m.get("score") or 0.0) for c, m in fused}
             hit_via = {c.chunk_id: m.get("via") for c, m in fused}
@@ -305,6 +308,8 @@ class RAGPipeline:
                     "via": hit_via.get(chunk.chunk_id),
                     # 块属于文档的哪一节（结构分块写进 metadata），出处能指出「在文档的哪一段」
                     "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
+                    # cross-encoder 相关性分（0~1）：和向量分不是同一量纲，只做参考
+                    "rerank_score": (meta_by_chunk.get(chunk.chunk_id) or {}).get("rerank_score"),
                 }
                 for chunk in source_chunks
             ],

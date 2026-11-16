@@ -64,6 +64,7 @@ async def rag_query(
             top_k=data.top_k,
             min_score=data.min_score,
             hybrid=data.hybrid,
+            rerank=data.rerank,
             db=db
         )
     except EmbeddingDimensionError as exc:

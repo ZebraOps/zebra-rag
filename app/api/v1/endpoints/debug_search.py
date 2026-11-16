@@ -33,6 +33,7 @@ async def debug_search(
     doc_type: Optional[str] = Query(None),
     top_k: int = Query(10, ge=1, le=20),
     hybrid: bool = Query(True, description="混合检索（向量+关键词）；false 只看纯向量，用于对照"),
+    rerank: bool = Query(True, description="融合后是否 rerank（cross-encoder）"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
     """只召回、不生成：返回每个命中块的相似度、命中来源与出处信息。
@@ -58,7 +59,8 @@ async def debug_search(
         if hybrid:
             from app.core.rag.hybrid import hybrid_search
             fused = await hybrid_search(q, vector, collection_ids,
-                                        [doc_type] if doc_type else None, top_k, db)
+                                        [doc_type] if doc_type else None, top_k, db,
+                                        rerank_enabled=rerank)
             hits = [(c, m.get("score") or 0.0) for c, m in fused]
             metas = {c.chunk_id: m for c, m in fused}
         else:
@@ -88,6 +90,7 @@ async def debug_search(
             "took_ms": round((time.perf_counter() - started) * 1000, 1),
             "top_k": top_k,
             "hybrid": hybrid,
+            "rerank": rerank,
             "hits": [
                 {
                     "doc_id": chunk.doc_id,
@@ -99,6 +102,7 @@ async def debug_search(
                     "vector_sim": (metas.get(chunk.chunk_id) or {}).get("vector_sim"),
                     "keyword_sim": (metas.get(chunk.chunk_id) or {}).get("keyword_sim"),
                     "rrf_score": (metas.get(chunk.chunk_id) or {}).get("rrf_score"),
+                    "rerank_score": (metas.get(chunk.chunk_id) or {}).get("rerank_score"),
                     "heading_path": (chunk.chunk_metadata or {}).get("heading_path"),
                     "chars": len(chunk.content or ""),
                     "preview": (chunk.content or "")[:160],
