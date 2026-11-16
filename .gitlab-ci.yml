@@ -51,6 +51,8 @@ test:
       tconn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
       with tconn.cursor() as cur:
           cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+          # 关键词检索走 pg_trgm（相似度函数 similarity/%），缺了它一半用例会 ERROR
+          cur.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
       tconn.close()
       PY
     - python -m pytest -q

@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 class TencentLLMClient:
+    # 最近一次调用的 usage（prompt/completion/total tokens）。流式与非流式都会写这里，
+    # 由调用方在落库时读取——返回值保持是纯文本，不改变现有调用方签名。
+    last_usage: dict = {}
     """腾讯CodingPlan LLM客户端"""
 
     def __init__(self):
@@ -63,7 +66,16 @@ class TencentLLMClient:
                 if response.status_code == 200:
                     data = response.json()
                     content = data['choices'][0]['message']['content']
-                    logger.info(f"✅ LLM生成成功: {len(content)} 字符")
+                    u = data.get("usage") or {}
+                    self.last_usage = {
+                        "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                        "completion_tokens": int(u.get("completion_tokens") or 0),
+                        "total_tokens": int(u.get("total_tokens") or 0),
+                        "model": data.get("model") or "",
+                        "stream": False,
+                    }
+                    logger.info("✅ LLM生成成功: %s 字符, tokens=%s",
+                                len(content), self.last_usage["total_tokens"])
                     return content
                 else:
                     logger.error(f"❌ LLM调用失败: {response.status_code} - {response.text}")
@@ -127,6 +139,7 @@ class TencentLLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": "知识库内容：" + chr(10) + context + chr(10) + chr(10) + "用户问题：" + question},
         ]
+        self.last_usage = {}
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
                 async with client.stream(
@@ -136,7 +149,10 @@ class TencentLLMClient:
                              "Content-Type": "application/json"},
                     json={"model": s.LLM_MODEL, "messages": messages,
                           "temperature": s.LLM_TEMPERATURE, "max_tokens": s.LLM_MAX_TOKENS,
-                          "stream": True},
+                          "stream": True,
+                          # 让服务端在最后一个空 choices 的 chunk 里回 usage；
+                          # 不带这个参数时流式调用的 token 数永远统计不到（账单只能靠估）
+                          "stream_options": {"include_usage": True}},
                 ) as resp:
                     if resp.status_code != 200:
                         body = (await resp.aread()).decode("utf-8", "ignore")[:200]
@@ -153,6 +169,16 @@ class TencentLLMClient:
                             chunk = json.loads(payload)
                         except json.JSONDecodeError:
                             continue
+                        # usage 尾包的 choices 是空数组，必须先取 usage 再判空
+                        u = chunk.get("usage")
+                        if u:
+                            self.last_usage = {
+                                "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                                "completion_tokens": int(u.get("completion_tokens") or 0),
+                                "total_tokens": int(u.get("total_tokens") or 0),
+                                "model": chunk.get("model") or "",
+                                "stream": True,
+                            }
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue

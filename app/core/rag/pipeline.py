@@ -400,14 +400,20 @@ class RAGPipeline:
             }
 
         # 4. 调用LLM生成答案
-        answer = await get_llm_client().generate_answer(question, context)
+        llm = get_llm_client()
+        answer = await llm.generate_answer(question, context)
+        usage = dict(getattr(llm, "last_usage", {}) or {})
 
-        # 5. 保存查询历史
+        # 5. 保存查询历史（带 token 用量：不含这个字段时费用只能靠字数估）
         query_history = QueryHistory(
             user_id=user_id,
             query_text=question,
             answer_text=answer,
-            source_docs=[chunk.doc_id for chunk in chunks[:5]]
+            source_docs=[chunk.doc_id for chunk in chunks[:5]],
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            model_name=(usage.get("model") or "")[:64] or None,
         )
         db.add(query_history)
         await db.commit()

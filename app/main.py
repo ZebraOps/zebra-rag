@@ -158,6 +158,10 @@ app.add_exception_handler(EmbeddingModelMismatch, embedding_model_mismatch_handl
 from app.api.v1.router import api_router
 app.include_router(api_router, prefix="/api")
 
+# 网关的 /rag 路由带 rewrite=/api（/rag/health → /api/health），所以这里补一个别名。
+# 没有它，前端只能直连 4124 —— 生产上就是「页面看得见、经网关看不见」。
+app.add_api_route("/api/health", health, methods=["GET"], include_in_schema=False)
+
 
 if __name__ == "__main__":
     import uvicorn

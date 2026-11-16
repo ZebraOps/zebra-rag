@@ -72,5 +72,11 @@ class QueryHistory(Base):
     rating = Column(Integer)  # 1-5星
     feedback = Column(Text)
 
+    # 本次回答的模型用量（流式与非流式都要记：只记一条路径等于账单少一半）
+    prompt_tokens = Column(Integer)
+    completion_tokens = Column(Integer)
+    total_tokens = Column(Integer)
+    model_name = Column(String(64))
+
     # 时间戳
     ctime = Column(DateTime, default=datetime.utcnow)

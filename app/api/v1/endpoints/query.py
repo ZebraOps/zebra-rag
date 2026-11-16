@@ -144,10 +144,15 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
         pieces: list[str] = []
         try:
             from app.core.rag.llm_client import get_llm_client
-            async for piece in get_llm_client().stream_answer(data.question, prepared["context"]):
+            llm = get_llm_client()
+            async for piece in llm.stream_answer(data.question, prepared["context"]):
                 pieces.append(piece)
                 yield sse("delta", {"text": piece})
+            # 流式必须带 stream_options.include_usage 才拿得到 token 数；
+            # 不带的话这里永远是空 dict，账单/成本统计整条流式路径都缺数据
+            usage = dict(getattr(llm, "last_usage", {}) or {})
         except Exception as exc:                  # noqa: BLE001
+            usage = {}
             yield sse("error", {"message": f"{type(exc).__name__}: {exc}"})
 
         answer = "".join(pieces)
@@ -159,6 +164,10 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
                 query_text=data.question,
                 answer_text=answer,
                 source_docs=[s.get("doc_id") for s in sources[:5]],
+                prompt_tokens=usage.get("prompt_tokens"),
+                completion_tokens=usage.get("completion_tokens"),
+                total_tokens=usage.get("total_tokens"),
+                model_name=(usage.get("model") or "")[:64] or None,
             )
             db.add(history)
             await db.commit()
@@ -169,7 +178,7 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
             import logging
             logging.getLogger(__name__).warning("流式问答落库失败：%s", exc)
 
-        yield sse("done", {"query_id": query_id})
+        yield sse("done", {"query_id": query_id, "usage": usage})
 
     return StreamingResponse(
         events(),
