@@ -30,6 +30,8 @@ KEY_MAP: dict[str, str] = {
     "rag.embedding.api_base": "OPENAI_API_BASE",
     "rag.embedding.model": "EMBEDDING_MODEL",
     "rag.embedding.dim": "EMBEDDING_DIM",
+    "rag.rerank.model": "RERANK_MODEL",
+    "rag.rerank.enabled": "RERANK_ENABLED",
     "rag.min_score": "MIN_SCORE",
     "rag.top_k": "TOP_K",
     "rag.llm.temperature": "LLM_TEMPERATURE",

@@ -79,6 +79,13 @@ async def create_document(
             await rag_pipeline.process_document(doc, collection_id=doc.collection_id, db=db)
             doc.status = "processed"
         except Exception as exc:                          # noqa: BLE001
+            from app.core.rag.errors import EmbeddingModelMismatch
+            if isinstance(exc, EmbeddingModelMismatch):
+                # 文档已经建了、但入不了库：留一条 failed 记录让用户看得见，
+                # 同时把原因以 409 抛出去（吞掉的话页面只显示「创建成功」，实际搜不到）
+                doc.status = "failed"
+                await db.commit()
+                raise
             logger.error("文档 %s 分块失败: %s", doc.doc_id, exc)
             doc.status = "failed"
         await db.commit()
@@ -258,6 +265,12 @@ async def update_document(
                 doc, collection_id=doc.collection_id, db=db
             )
         except Exception as exc:                          # noqa: BLE001
+            # 模型不一致是「环境变了」，不是「这篇文档坏了」：必须原样抛给调用方（409），
+            # 否则前端只看到「已保存」，而正文已经改了、向量还是旧的 —— 检索静默错。
+            from app.core.rag.errors import EmbeddingModelMismatch
+            if isinstance(exc, EmbeddingModelMismatch):
+                await db.rollback()
+                raise
             logger.error("文档 %s 内容变更后重新分块失败: %s", doc.doc_id, exc)
             # 兜住「旧块已删、新块没写进去」的中间态（例如 commit 阶段失败）：回滚后
             # 旧块继续可检索。rollback 会让本会话里所有对象过期，重新取一次再序列化，
@@ -313,11 +326,18 @@ async def delete_document(
 async def process_document(
     doc_id: int,
     request: Request,
+    force: bool = Query(False, description="强制全量重嵌（换 embedding 模型后用）"),
     db: AsyncSession = Depends(get_async_db),
 ):
     """把文档重新切片并生成向量。发布时调用它，才是「发布即可检索」。
 
-    幂等性：会把该文档已有的 chunk 删掉再重建（同一份内容重复处理不会翻倍）。
+    两种模式：
+    - 默认：**增量**——内容没变的块直接复用已有向量，只嵌变化的（改一节只付一次嵌入）。
+    - `force=true`：先删该文档全部切片再整篇重嵌。换 embedding 模型后必须用它，
+      否则增量逻辑会认为「内容没变」而跳过，向量仍是旧模型的。
+
+    这里**不要**无条件删 chunk：早期版本在这一层删了再重建，等于每次 process 都全量重嵌，
+    pipeline 里的增量复用一次都没生效过（日志里「复用 N」永远是 0）。
     """
     query = select(Document).where(Document.doc_id == doc_id)
     doc = (await db.execute(query)).scalar_one_or_none()
@@ -325,23 +345,29 @@ async def process_document(
         return error_response(404, "Document not found")
     ensure_collection_allowed(request, doc.collection_id)
 
-    from sqlalchemy import delete as sa_delete
-    from app.models import Chunk
     from app.core.rag.pipeline import rag_pipeline
 
-    await db.execute(sa_delete(Chunk).where(Chunk.doc_id == doc_id))
-    await db.commit()
-
     try:
-        chunks = await rag_pipeline.process_document(doc, doc.collection_id, db)
+        chunks = await rag_pipeline.process_document(doc, doc.collection_id, db, force=force)
     except Exception as exc:
-        doc.status = "draft"
-        await db.commit()
-        return error_response(502, f"切片入库失败：{exc}")
+        # 模型不一致这类错误要保留原状态（文档本身没问题，是环境变了）
+        from app.core.rag.errors import EmbeddingModelMismatch
+        if not isinstance(exc, EmbeddingModelMismatch):
+            doc.status = "draft"
+            await db.commit()
+            return error_response(502, f"切片入库失败：{exc}")
+        raise
 
     doc.status = "processed"
     await db.commit()
-    return ResponseModel(data={"doc_id": doc_id, "chunks": len(chunks)}, message=f"已重建 {len(chunks)} 个切片")
+    stats = getattr(rag_pipeline, "last_index_stats", {}) or {}
+    detail = ""
+    if stats:
+        detail = f"（复用 {stats.get('reused', 0)}，新嵌入 {stats.get('embedded', 0)}，删除 {stats.get('removed', 0)}）"
+    return ResponseModel(
+        data={"doc_id": doc_id, "chunks": len(chunks), "force": force, **stats},
+        message=f"已重建 {len(chunks)} 个切片{detail}",
+    )
 
 @router.get("/{doc_id}/versions", response_model=ResponseModel[list])
 async def list_document_versions(

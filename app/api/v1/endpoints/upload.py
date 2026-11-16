@@ -148,6 +148,11 @@ async def upload_document(
     try:
         chunks = await rag_pipeline.process_document(doc, collection_id, db)
     except Exception as exc:
+        from app.core.rag.errors import EmbeddingModelMismatch
+        if isinstance(exc, EmbeddingModelMismatch):
+            # 上传是「文件已经落盘 + 文档已建档」，但向量写不进去：409 比 502 更准确
+            await db.commit()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         doc.status = "draft"
         await db.commit()
         raise HTTPException(status_code=502, detail=f"切片入库失败：{exc}") from exc

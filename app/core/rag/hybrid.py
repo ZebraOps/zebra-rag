@@ -263,7 +263,7 @@ async def hybrid_search(
     doc_types: Optional[List[str]],
     top_k: int,
     db: AsyncSession,
-    rerank_enabled: bool = True,
+    rerank_enabled: Optional[bool] = None,   # None = 用配置（rag.rerank.enabled）
     mmr_enabled: Optional[bool] = None,     # None = 用配置默认（默认关闭）
 ) -> List[tuple[Chunk, dict]]:
     """向量 + 关键词 → RRF。每块带 vector_sim / keyword_sim / via / rrf_score。
@@ -320,6 +320,9 @@ async def hybrid_search(
     # rerank：直接对已经组装好的 out 重排（早期版本在这里重建 fused，
     # 结果 rerank 分和顺序都被后面的 return 丢掉了 —— 调用方看到的完全没变）。
     # 失败就保持融合顺序：rerank 是增强，不是前置条件。
+    if rerank_enabled is None:
+        from app.core.config import get_settings as _cfg
+        rerank_enabled = bool(getattr(_cfg(), "RERANK_ENABLED", True))
     if rerank_enabled and out:
         from app.core.config import get_settings
         from app.core.rag.rerank import rerank as _rerank

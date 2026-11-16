@@ -319,3 +319,74 @@ async def test_collection_with_invalid_chunk_size_falls_back_to_global(
 
     assert len(chunks) == 2
     assert len(chunks[0].content) == CHUNK_SIZE
+
+
+# ---------------------------------------------------------------- 模型一致性守卫
+async def test_chunks_record_the_embedding_model(db_session, offline_rag):
+    """每块要记下「你的向量是谁算的」——换模型时靠它判断能不能混用。"""
+    collection = await make_collection(db_session, "kb-model")
+    document = await make_document(
+        db_session, content="重启服务的步骤", collection_id=collection.collection_id
+    )
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+
+    current = get_settings().EMBEDDING_MODEL
+    assert chunks and all(c.embedding_model == current for c in chunks)
+
+
+async def test_ingest_refuses_when_stored_vectors_come_from_another_model(
+    db_session, offline_rag
+):
+    """换 embedding 模型后不重建就入库：必须报错，不能静默写入混合向量。
+
+    混用的后果不是报错而是「检索结果随机」，所以这里宁可让入库失败。
+    """
+    from app.core.rag.errors import EmbeddingModelMismatch
+
+    collection = await make_collection(db_session, "kb-stale")
+    document = await make_document(
+        db_session, content="慢查询怎么优化", collection_id=collection.collection_id
+    )
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+    # 模拟「库里的向量是旧模型算的」
+    for c in chunks:
+        c.embedding_model = "text-embedding-old"
+    await db_session.commit()
+
+    with pytest.raises(EmbeddingModelMismatch) as ei:
+        await rag_pipeline.process_document(
+            document, collection_id=collection.collection_id, db=db_session
+        )
+
+    msg = str(ei.value)
+    assert "text-embedding-old" in msg
+    assert "rebuild-embeddings" in msg        # 报错要带可操作的修法
+
+
+async def test_force_rebuild_reembeds_everything(db_session, offline_rag):
+    """force=True：先删切片再整篇重嵌（换模型后必须走这条路）。"""
+    collection = await make_collection(db_session, "kb-force")
+    document = await make_document(
+        db_session, content="备份与恢复演练", collection_id=collection.collection_id
+    )
+    await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session
+    )
+    # 把模型标成旧的，force 应该无视它（重建期间库内必然半新半旧）
+    for c in (await db_session.scalars(select(Chunk))).all():
+        c.embedding_model = "text-embedding-old"
+    await db_session.commit()
+
+    chunks = await rag_pipeline.process_document(
+        document, collection_id=collection.collection_id, db=db_session, force=True
+    )
+
+    current = get_settings().EMBEDDING_MODEL
+    assert chunks and all(c.embedding_model == current for c in chunks)
+    assert rag_pipeline.last_index_stats["reused"] == 0      # 全部重嵌，没有复用
+    assert rag_pipeline.last_index_stats["embedded"] == len(chunks)

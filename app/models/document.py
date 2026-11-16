@@ -87,6 +87,10 @@ class Chunk(Base):
     # 向量嵌入（OpenAI embedding维度：1536）
     embedding = Column(Vector(1536))
 
+    # 生成这条向量用的是哪个模型。换 embedding 模型时靠它判断「库里的向量还能不能跟新查询比」：
+    # 没有这个字段时，改了配置也不报错，只会让检索静默变差（新旧向量不在同一空间）。
+    embedding_model = Column(String(64))
+
     # 元数据（改名为chunk_metadata避免与SQLAlchemy的metadata冲突）
     chunk_metadata = Column(JSON)  # {"page": 1, "section": "概述"}
 

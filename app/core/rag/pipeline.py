@@ -13,6 +13,7 @@ from app.core.rag.embeddings_tencent import get_embedding_service
 from app.core.rag.chunking import TextChunker, get_text_chunker
 from app.core.rag.retrieval import get_retrieval_service
 from app.core.rag.llm_client import get_llm_client
+from app.core.rag.errors import EmbeddingModelMismatch
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,8 @@ class RAGPipeline:
         self,
         document: Document,
         collection_id: int,
-        db: AsyncSession
+        db: AsyncSession,
+        force: bool = False,
     ) -> List[Chunk]:
         """
         处理文档：分块 + 嵌入 + 存储
@@ -38,6 +40,11 @@ class RAGPipeline:
             document: 文档对象
             collection_id: 集合ID
             db: 数据库会话
+            force: 强制重建——先删掉这篇文档现有切片，再整篇重新嵌入。
+                   换 embedding 模型后必须用它（否则增量复用会认为「内容没变」而跳过，
+                   向量还是旧模型的，检索照样不准）。force 会跳过模型一致性校验，
+                   因为重建期间库里必然是「半新半旧」；重建完用 /health 的
+                   embedding_consistent 确认收敛。
 
         Returns:
             分块列表
@@ -60,6 +67,13 @@ class RAGPipeline:
             await db.commit()
             return []
 
+        # 强制重建：先清空本篇切片，后面的「增量复用」自然全部落空 → 整篇重嵌
+        if force:
+            await db.execute(delete(Chunk).where(Chunk.doc_id == document.doc_id))
+            await db.commit()
+            logger.warning("文档 %s 强制重建：已删除旧切片，整篇重新嵌入（库内暂时半新半旧）",
+                           document.doc_id)
+
         # 2. 增量索引：只对「内容变了的新块」调 embedding
         # 原实现每次重新入库都把整篇重嵌一遍：改一个错字也要重嵌全部块，
         # 文档一多既慢又费钱（embedding 是按 token 计费），而且块 id 全变，
@@ -68,6 +82,28 @@ class RAGPipeline:
         existing = (await db.execute(
             select(Chunk).where(Chunk.doc_id == document.doc_id)
         )).scalars().all()
+
+        # 换 embedding 模型必须先重建：新旧向量不在同一空间，混在一起检索不会报错，
+        # 只会让结果变成随机。这里直接拦下——宁可入库失败，也不能写进去。
+        #
+        # 查的是**全库**而不是本篇：只要库里有别的文档还是旧模型的向量，此刻检索就已经不准了，
+        # 再往里塞新模型的块只会让「半新半旧」更难收拾。
+        current_model = get_settings().EMBEDDING_MODEL
+        stale_models: set[str] = set()
+        if not force:                 # force = 正在全量重建，库内必然半新半旧，不必校验
+            stale_models = set((await db.execute(
+                select(Chunk.embedding_model).where(
+                    Chunk.embedding_model.isnot(None),
+                    Chunk.embedding_model != current_model,
+                ).distinct()
+            )).scalars().all())
+        if stale_models:
+            mine = {c.embedding_model for c in existing
+                    if c.embedding_model and c.embedding_model != current_model}
+            raise EmbeddingModelMismatch(
+                doc_id=document.doc_id if mine else None,
+                stored=list(stale_models), current=current_model,
+            )
         # 按内容建**队列**而不是 dict：同一篇里可以有两块内容完全相同
         # （长文里重复的「x」段落、模板化的命令块），用 dict 会把第二块当成
         # 「已复用」直接丢掉 —— 实测 "x"*1200 切出 3 块只入库 2 块，正文少了 200 字。
@@ -106,6 +142,7 @@ class RAGPipeline:
                 chunk.chunk_index = i
                 chunk.chunk_metadata = chunk_data["metadata"]
                 chunk.collection_id = collection_id
+                chunk.embedding_model = chunk.embedding_model or current_model
                 db.add(chunk)
                 chunks.append(chunk)
             else:
@@ -115,6 +152,7 @@ class RAGPipeline:
                     content=text,
                     chunk_index=i,
                     embedding=embeddings[text],
+                    embedding_model=current_model,
                     chunk_metadata=chunk_data["metadata"],
                 )
                 db.add(chunk)

@@ -111,14 +111,47 @@ async def health():
     拉到哪个版本」。没有这两个字段时，「改了没生效」只能靠猜。
     """
     from app.core import remote_config
+    from app.core.rag.errors import EmbeddingModelMismatch
+    from sqlalchemy import func, select
+    from app.db.session import AsyncSessionLocal
+    from app.models import Chunk
+
     snap = remote_config.snapshot()
+    settings = get_settings()
+    current = settings.EMBEDDING_MODEL
+
+    # 库里还有多少块是「别的模型」生成的向量。>0 就说明此刻检索已经不准了，
+    # 页面/巡检能直接看到，不用等用户报「搜不到了」。
+    stale = 0
+    models: list[str] = []
+    try:
+        async with AsyncSessionLocal() as db:
+            rows = (await db.execute(
+                select(Chunk.embedding_model, func.count()).group_by(Chunk.embedding_model)
+            )).all()
+        models = sorted({m for m, _ in rows if m})
+        stale = sum(n for m, n in rows if m and m != current)
+    except Exception as exc:                      # noqa: BLE001  健康检查不该因为查询失败而挂
+        logger.warning("健康检查统计 embedding 模型失败：%s", exc)
+
     return {
         "status": "ok",
         "config_source": snap["source"],      # platform / file
         "config_version": snap["version"],
         "config_last_ok": snap["last_ok"],
         "config_error": snap["last_error"] or None,
+        "embedding_model": current,
+        "embedding_dim": settings.EMBEDDING_DIM,
+        "chunk_models": models,
+        "stale_chunks": stale,
+        "embedding_consistent": stale == 0,
     }
+
+
+# 领域异常 → 明确的 HTTP 状态码（否则用户只会看到 500 加一段栈）
+from app.api.errors import embedding_model_mismatch_handler
+from app.core.rag.errors import EmbeddingModelMismatch
+app.add_exception_handler(EmbeddingModelMismatch, embedding_model_mismatch_handler)
 
 
 # 导入并注册API路由

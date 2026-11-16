@@ -33,7 +33,7 @@ async def debug_search(
     doc_type: Optional[str] = Query(None),
     top_k: int = Query(10, ge=1, le=20),
     hybrid: bool = Query(True, description="混合检索（向量+关键词）；false 只看纯向量，用于对照"),
-    rerank: bool = Query(True, description="融合后是否 rerank（cross-encoder）"),
+    rerank: Optional[bool] = Query(None, description="融合后是否 rerank（不传 = 用配置默认）"),
     mmr: Optional[bool] = Query(None, description="是否做 MMR 去冗余（不传 = 用配置默认，默认关闭）"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
