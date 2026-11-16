@@ -137,6 +137,7 @@ def rrf_fuse(
     vector_hits: Sequence[Chunk],
     keyword_hits: Sequence[Chunk],
     top_k: int,
+    keywords: Sequence[str] = (),
 ) -> tuple[List[Chunk], dict[int, dict]]:
     """RRF 融合两路结果，返回 (排好序的块, 每块的命中来源信息)。
 
@@ -157,12 +158,25 @@ def rrf_fuse(
     for rank, chunk in enumerate(keyword_hits, 1):
         cid = chunk.chunk_id
         by_id.setdefault(cid, chunk)
-        scores[cid] = scores.get(cid, 0.0) + 1.0 / (RRF_K + rank)
+        # 关键词路加权：命中长标识符（circuit_breaking_exception 这种）时它比向量准得多。
+        # 不加权会出现「两路各排第 1 → 分数相同 → 被 chunk_id 决定先后」，
+        # 实测 circuit_breaking_exception 因此掉到第 5 名。
+        strong = any(len(t) >= 8 and t.isascii() and t.lower() in (chunk.content or "").lower()
+                     for t in keywords)
+        weight = 1.6 if strong else 1.0
+        scores[cid] = scores.get(cid, 0.0) + weight / (RRF_K + rank)
         info.setdefault(cid, {"vector_rank": None, "keyword_rank": None})
         info[cid]["keyword_rank"] = rank
 
     # 分数相同（例如两路都排第 1）时按 chunk_id 稳定排序，避免评测数字抖动
-    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k]
+    # 平手规则要显式写出来：两路都命中的块优先，其次关键词强命中，最后按 chunk_id 稳定排序。
+    # 只按 (-score, chunk_id) 排会让「关键词独家命中」输给「向量独家命中」——那是错的取向。
+    def _tie(cid: int) -> tuple:
+        meta = info.get(cid) or {}
+        both = bool(meta.get("vector_rank") and meta.get("keyword_rank"))
+        return (0 if both else 1, 0 if meta.get("keyword_rank") else 1, cid)
+
+    ordered = sorted(scores.items(), key=lambda kv: (-kv[1], _tie(kv[0])))[:top_k]
     out: List[Chunk] = []
     out_info: dict[int, dict] = {}
     for cid, score in ordered:
@@ -214,7 +228,7 @@ async def hybrid_search(
         for c in kw_hits
     }
 
-    fused, info = rrf_fuse(vector_hits, kw_hits, top_k)
+    fused, info = rrf_fuse(vector_hits, kw_hits, top_k, keywords=terms)
     # 拒答门控要用「向量看过的最好分数」，不能用融合后的第一名分数：
     # 融合之后第一名常常是关键词命中的块（trigram 分只有 0.1~0.3），
     # 拿它比 0.45 的阈值会把本来能答的问题判成「没有相关资料」（实测误拒率从 12.5% 涨到 18.8%）。
