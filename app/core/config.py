@@ -39,8 +39,10 @@ class Settings(BaseSettings):
     RERANK_ENABLED: bool = Field(default=True)
     RERANK_MODEL: str = Field(default="gte-rerank-v2")
     RERANK_CANDIDATES: int = Field(default=20)
-    # MMR 去冗余：λ 越大越看重相关性，越小越看重多样性
-    MMR_ENABLED: bool = Field(default=True)
+    # MMR 去冗余：λ 越大越看重相关性，越小越看重多样性。
+    # 默认关闭：64 用例实测开启后 Recall 100%→98%、MRR 0.967→0.957，
+    # 换来的是 top5 覆盖文档数 2.42→2.75。检索质量优先，需要时按请求开（mmr=true）。
+    MMR_ENABLED: bool = Field(default=False)
     MMR_LAMBDA: float = Field(default=0.7)
 
     # LLM参数

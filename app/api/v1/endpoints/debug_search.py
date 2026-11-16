@@ -34,7 +34,7 @@ async def debug_search(
     top_k: int = Query(10, ge=1, le=20),
     hybrid: bool = Query(True, description="混合检索（向量+关键词）；false 只看纯向量，用于对照"),
     rerank: bool = Query(True, description="融合后是否 rerank（cross-encoder）"),
-    mmr: bool = Query(True, description="是否做 MMR 去冗余"),
+    mmr: Optional[bool] = Query(None, description="是否做 MMR 去冗余（不传 = 用配置默认，默认关闭）"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
     """只召回、不生成：返回每个命中块的相似度、命中来源与出处信息。

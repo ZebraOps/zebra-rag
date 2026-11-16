@@ -264,7 +264,7 @@ async def hybrid_search(
     top_k: int,
     db: AsyncSession,
     rerank_enabled: bool = True,
-    mmr_enabled: bool = True,
+    mmr_enabled: Optional[bool] = None,     # None = 用配置默认（默认关闭）
 ) -> List[tuple[Chunk, dict]]:
     """向量 + 关键词 → RRF。每块带 vector_sim / keyword_sim / via / rrf_score。
 
@@ -340,6 +340,9 @@ async def hybrid_search(
 
     # MMR 去冗余：同一篇文档的相邻块常常一起被召回，四个位置讲的是同一件事。
     # 在 rerank 之后做（rerank 只管单条相关性，不管彼此重复），只对候选集取子集。
+    if mmr_enabled is None:
+        from app.core.config import get_settings as _cfg
+        mmr_enabled = bool(getattr(_cfg(), "MMR_ENABLED", False))
     if mmr_enabled and len(out) > 1:
         from app.core.config import get_settings as _gs
         st = _gs()
