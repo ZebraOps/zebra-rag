@@ -72,9 +72,16 @@
 用户提问 ──▶ 召回 top-k ──▶ LLM 组织答案（带出处）
 ```
 
-**当前状态（重要）**：RAG 有真实的 embedding → pgvector → LLM 管道，但**尚未接入网关和 MCP**——网关没有 `/rag/query` 路由（实测 404），小马也用不到它。它目前是一个能跑通的独立服务，属于「孤岛」。
+**当前状态（2026-11-16 实测）**：RAG **已接入网关与小马**，不再是孤岛。
 
-下一步计划：给网关补 `/rag/*` 路由 + 一个 `rag_query` MCP 工具，让小马回答问题时能引用平台文档，而不是靠模型自己编。
+| 接线点 | 状态 | 证据 |
+|---|---|---|
+| 网关路由 | ✅ `prefix=/rag → host.docker.internal:4124`，`rewrite=/api` | `POST http://127.0.0.1:4121/rag/query` 返回 200，答案带 `[1][2]`、出处 3 条（同一个问题直连 4124 `/api/query` 结果一致） |
+| MCP 工具 | ✅ 3 个：`rag_query`(POST `/rag/query`)、`rag_documents`(GET `/rag/documents`)、`rag_document_create`(POST `/rag/documents`) | `agent_tool` 表 3 行，`service=rag` |
+| 小马可调用 | ✅ | `python mcp_server/rag_tool_check.py` 返回 5 步重启流程 + 出处《重启服务 SOP v3》+ `query_id=986` |
+
+> 历史上的「孤岛」描述写于 2026-11-03（`a302a4f`），当时网关确实没有 `/rag` 路由、也没有 MCP 工具；
+> 这两件事已在 2026-11 补齐并实测通过。看到旧文档里写「404」的，属于过期信息。
 
 ---
 
