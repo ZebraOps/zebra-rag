@@ -667,7 +667,7 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 
 ## 🧪 测试与质量现状
 
-- **75 个单测通过**（`pytest`，建独立 `zebra_rag_test` 库 + 确定性替身向量）
+- **103 个单测通过**（`pytest`，建独立 `zebra_rag_test` 库 + 确定性替身向量；`PG_SERVER=127.0.0.1:15432`）
 - **端到端评测**：`ZebraAgent/deploy/scripts/kb_corpus.py` 灌 23 篇语料，`kb-eval.py --run` 跑 64 用例
 
 | 配置 | Recall@5 | MRR@5 | 拒答 | 误拒 | 引用 |
