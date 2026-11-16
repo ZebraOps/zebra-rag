@@ -12,6 +12,10 @@ from app.core.config import get_settings
 logger = logging.getLogger(__name__)
 
 
+# 百炼 text-embedding-v4 的硬限制：单次请求最多 10 条
+API_MAX_BATCH = 10
+
+
 class TencentEmbeddingService:
     """腾讯CodingPlan嵌入服务"""
 
@@ -49,6 +53,9 @@ class TencentEmbeddingService:
 
         if batch_size is None:
             batch_size = self.batch_size
+        # 百炼 embedding 接口单次请求最多 10 条文本、单条 ≤ 8192 token。
+        # 配置里写 100 也不会生效——只是把 400 推迟到第一次真嵌入时才暴露。
+        batch_size = max(1, min(int(batch_size or 10), API_MAX_BATCH))
 
         all_embeddings = []
 
@@ -90,9 +97,10 @@ class TencentEmbeddingService:
                         await asyncio.sleep(0.5)
 
                 except Exception as e:
-                    logger.error(f"❌ 嵌入异常: {e}")
-                    # 返回空向量作为fallback
-                    all_embeddings.extend([[0.0] * 1536 for _ in batch])
+                    # 绝不零向量兜底：零向量永远召不回，但接口 200、日志一行 warning，
+                    # 表现成「文档录进去了搜不到」——最难查的一类假象。
+                    logger.error("❌ 嵌入异常: %s", e)
+                    raise
 
         return all_embeddings
 

@@ -48,7 +48,8 @@ class Settings(BaseSettings):
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)
     LLM_MAX_TOKENS: int = Field(default=2000)
-    EMBEDDING_BATCH_SIZE: int = Field(default=100)
+    # 百炼 embedding 单请求最多 10 条（硬限制，写大了会 400）；代码里还会再夹一次
+    EMBEDDING_BATCH_SIZE: int = Field(default=10)
 
     # 服务配置
     SERVICE_PORT: int = Field(default=4124)
