@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     MMR_LAMBDA: float = Field(default=0.7)
     # 限流：每个用户每分钟问答数 / 每小时入库数。
     # 0 表示不限制，方便本地联调时全关（默认给一个宽松值，不是摆设）。
+    # 文档版本保留个数（全量快照，长期高频改动会让表无限增长；0 = 不裁剪）
+    VERSION_KEEP: int = Field(default=20)
     RATE_LIMIT_QUERY_PER_MIN: int = Field(default=30)
     RATE_LIMIT_INGEST_PER_HOUR: int = Field(default=60)
 

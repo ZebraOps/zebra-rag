@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Document, DocumentVersion
@@ -68,4 +68,29 @@ async def snapshot(
     await db.commit()
     await db.refresh(v)
     log.info("文档 %s 快照 v%s（%s）：%s", doc.doc_id, v.version, source, v.change_note)
+
+    await _prune(doc.doc_id, db, v.version)
     return v
+
+
+async def _prune(doc_id: int, db: AsyncSession, latest: int) -> None:
+    """只保留最近 N 个版本（配置 rag.version_keep，默认 20）。
+
+    为什么必须裁：`document_versions` 存的是全量快照，长期高频改一篇长文档会让库无限长胖，
+    而且没人会去翻第 200 版——留着只增加备份体积与恢复时间。
+    裁的时候保留「最新 N 个」，不是「最早的 N 个」：回滚要找的是最近的状态。
+    """
+    from app.core.config import get_settings
+
+    keep = int(getattr(get_settings(), "VERSION_KEEP", 20) or 0)
+    if keep <= 0 or latest <= keep:
+        return
+    cutoff = latest - keep          # 保留 version > cutoff 的
+    await db.execute(
+        delete(DocumentVersion).where(
+            DocumentVersion.doc_id == doc_id,
+            DocumentVersion.version <= cutoff,
+        )
+    )
+    await db.commit()
+    log.info("文档 %s 版本裁剪：保留 v%s 起最近 %s 个", doc_id, cutoff + 1, keep)
