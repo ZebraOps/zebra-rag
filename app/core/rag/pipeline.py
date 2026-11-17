@@ -231,7 +231,8 @@ class RAGPipeline:
         rerank: Optional[bool] = None,
         mmr: Optional[bool] = None,
         return_context: bool = False,
-        db: AsyncSession = None
+        db: AsyncSession = None,
+        is_test: bool = False,
     ) -> dict:
         """
         RAG问答查询
@@ -344,6 +345,7 @@ class RAGPipeline:
                 answer_text=answer,
                 source_docs=[],
                 refused=True,
+                is_test=is_test,
                 top_score=round(float(best), 4),
                 hit_count=0,
                 latency_ms=int((time.perf_counter() - t_start) * 1000),
@@ -418,6 +420,7 @@ class RAGPipeline:
             source_docs=[chunk.doc_id for chunk in chunks[:5]],
             # 质量看板靠这四列：没有它们，只能知道「有人问」，不知道「答得好不好」
             refused=False,
+            is_test=is_test,
             top_score=round(float(kept[0][1]), 4) if kept else None,
             hit_count=len(kept),
             latency_ms=int((time.perf_counter() - t_start) * 1000),

@@ -17,7 +17,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_async_db
@@ -55,7 +55,8 @@ async def feedback_cases(
     期望文档取「当时引用过的文档标题」——它是系统给出的答案依据，
     导出时由人来判断「这个依据对不对」，所以只给候选，不写成既定事实。
     """
-    stmt = select(QueryHistory).where(QueryHistory.rating.is_not(None))
+    stmt = select(QueryHistory).where(QueryHistory.rating.is_not(None),
+                                     func.coalesce(QueryHistory.is_test, False).is_(False))
     if rating in (1, -1):
         stmt = stmt.where(QueryHistory.rating == rating)
     stmt = stmt.order_by(desc(QueryHistory.query_id)).limit(limit)
@@ -85,12 +86,14 @@ async def feedback_cases(
 @router.get("/feedback/stats", response_model=ResponseModel[dict])
 async def feedback_stats(db: AsyncSession = Depends(get_async_db)):
     """好评率 + 未评价数：判断「反馈」这件事本身有没有人用。"""
-    all_rows = (await db.execute(select(QueryHistory.rating))).scalars().all()
+    all_rows = (await db.execute(select(QueryHistory.rating).where(
+        func.coalesce(QueryHistory.is_test, False).is_(False)))).scalars().all()
     rated = [r for r in all_rows if r is not None]
     good = sum(1 for r in rated if r == 1)
     bad = sum(1 for r in rated if r == -1)
     tokens = (await db.execute(
-        select(QueryHistory.total_tokens).where(QueryHistory.total_tokens.is_not(None))
+        select(QueryHistory.total_tokens).where(QueryHistory.total_tokens.is_not(None),
+                                                    func.coalesce(QueryHistory.is_test, False).is_(False))
     )).scalars().all()
     return ResponseModel(data={
         "total_queries": len(all_rows),

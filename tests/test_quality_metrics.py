@@ -77,3 +77,24 @@ async def test_process_keeps_business_status(db_session, offline_rag):
     fresh = (await db_session.execute(select(Document).where(Document.doc_id == doc.doc_id))).scalar_one()
     assert fresh.status == "draft"
     assert fresh.status != "processed"
+
+
+async def test_metrics_excludes_test_traffic(db_session):
+    """自测流量不能进看板：否则跑一次冒烟就把拒答率推到 38%，第二天推给用户的是假告警。"""
+    from datetime import datetime
+
+    now = datetime.utcnow()
+    db_session.add_all([
+        QueryHistory(query_text="真实问题", answer_text="a", refused=False, is_test=False,
+                     top_score=0.8, hit_count=2, latency_ms=1500, ctime=now),
+        QueryHistory(query_text="zzz", answer_text="拒答", refused=True, is_test=True,
+                     top_score=0.1, hit_count=0, latency_ms=300, ctime=now),
+    ])
+    await db_session.commit()
+
+    from app.api.v1.endpoints import metrics
+    rows = (await metrics.daily_metrics(days=2, db=db_session)).data
+    today = [r for r in rows if r["day"] == now.strftime("%Y-%m-%d")]
+    assert today, rows
+    assert today[0]["queries"] == 1          # 只算那一条真实问题
+    assert today[0]["refused"] == 0

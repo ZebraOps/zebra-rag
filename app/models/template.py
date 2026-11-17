@@ -84,6 +84,9 @@ class QueryHistory(Base):
     top_score = Column(Float)
     hit_count = Column(Integer)
     latency_ms = Column(Integer)
+    # 测试/联调流量：看板与告警一律排除。否则我自己跑一遍冒烟就会把「拒答率」推到 38%，
+    # 第二天早上推给他的就是一条假告警——这种噪音比没有告警更糟。
+    is_test = Column(Boolean, default=False)
 
     # 时间戳
     ctime = Column(DateTime, default=datetime.utcnow)

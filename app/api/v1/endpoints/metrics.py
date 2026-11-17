@@ -42,6 +42,7 @@ async def daily_metrics(
                count(*) FILTER (WHERE rating = -1) AS down
         FROM query_history
         WHERE ctime >= now() - make_interval(days => :days)
+          AND coalesce(is_test, false) = false
         GROUP BY 1 ORDER BY 1 DESC
     """)
     rows = (await db.execute(sql, {"days": days})).mappings().all()
@@ -83,6 +84,7 @@ async def summary_metrics(
         FROM query_history
         WHERE ctime >= now() - make_interval(days => :from_d)
           AND ctime <  now() - make_interval(days => :to_d)
+          AND coalesce(is_test, false) = false
     """)
 
     def _agg(row):

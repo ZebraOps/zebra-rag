@@ -55,6 +55,8 @@ async def rag_query(
 
     # 获取用户ID
     user_id = request.state.user_id
+    # 测试流量标记（与流式端点同一约定）：看板/告警排除，避免自测把指标打歪
+    is_test = request.headers.get("X-Zebra-Test", "") in ("1", "true", "yes")
 
     # 调用RAG管道
     # 检索向量维度不对（例如自建客户端直接传了个 2 维数组）属于调用方参数错误：
@@ -70,7 +72,8 @@ async def rag_query(
             hybrid=data.hybrid,
             rerank=data.rerank,
             mmr=data.mmr,
-            db=db
+            db=db,
+            is_test=is_test,
         )
     except EmbeddingDimensionError as exc:
         return error_response(400, str(exc))
@@ -110,6 +113,9 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
             effective_collections = allowed
 
     user_id = request.state.user_id
+    # 测试/联调流量：冒烟脚本带 X-Zebra-Test: 1，看板与告警一律排除，
+    # 否则一次自测就能把拒答率推到 38%，第二天早上推给用户的是假告警
+    is_test = request.headers.get("X-Zebra-Test", "") in ("1", "true", "yes")
 
     async def events():
         def sse(event: str, payload: dict) -> str:
@@ -129,6 +135,7 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
                 mmr=data.mmr,
                 return_context=True,
                 db=db,
+                is_test=is_test,
             )
         except Exception as exc:                  # noqa: BLE001
             yield sse("error", {"message": f"{type(exc).__name__}: {exc}"})
@@ -147,6 +154,7 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
                     answer_text=prepared.get("answer") or "",
                     source_docs=[],
                     refused=True,
+                    is_test=is_test,
                     top_score=prepared.get("best_score"),
                     hit_count=0,
                     latency_ms=int((time.perf_counter() - t_stream) * 1000),
@@ -190,6 +198,7 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
                 answer_text=answer,
                 source_docs=[s.get("doc_id") for s in sources[:5]],
                 refused=False,
+                is_test=is_test,
                 top_score=round(float(sources[0].get("score") or 0.0), 4) if sources else None,
                 hit_count=len(sources),
                 latency_ms=int((time.perf_counter() - t_stream) * 1000),
