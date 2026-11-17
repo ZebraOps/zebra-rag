@@ -5,7 +5,7 @@ stages:
 
 test:
   stage: verify
-  image: python:3.11
+  image: python:3.11-slim
   services:
     - name: pgvector/pgvector:pg16
       alias: postgres
