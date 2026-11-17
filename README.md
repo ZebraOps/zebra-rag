@@ -116,6 +116,16 @@
 `summary` 会给近 N 天 vs 前 N 天的**环比**——只看单个数没意义，「从 6% 涨到 18%」才说明出事了。
 `deploy/scripts/rag-quality-alert.py` 按阈值判红并退出非 0，由每日 cron 推送到飞书。
 
+### 限流（防手滑，不是防攻击）
+
+| 桶 | 默认 | 触发时 |
+|---|---|---|
+| 问答 `POST /query*` | 每用户 30 次/分钟 | 429 + `Retry-After` |
+| 入库 `POST /documents*`、`/collections*` | 每用户 60 次/小时 | 同上 |
+
+按**用户**计（网关校验过的 `X-User-Id`），GET 一律放行；`0` = 不限制。
+实现在进程内存里（单实例单进程），多副本部署时要挪到网关/Redis——这点写在注释里，不假装通用。
+
 ### 部署与依赖（真实端口）
 
 ![部署与依赖](docs/diagrams/rag/d4-deployment.png)

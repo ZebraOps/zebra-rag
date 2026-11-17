@@ -44,6 +44,10 @@ class Settings(BaseSettings):
     # 换来的是 top5 覆盖文档数 2.42→2.75。检索质量优先，需要时按请求开（mmr=true）。
     MMR_ENABLED: bool = Field(default=False)
     MMR_LAMBDA: float = Field(default=0.7)
+    # 限流：每个用户每分钟问答数 / 每小时入库数。
+    # 0 表示不限制，方便本地联调时全关（默认给一个宽松值，不是摆设）。
+    RATE_LIMIT_QUERY_PER_MIN: int = Field(default=30)
+    RATE_LIMIT_INGEST_PER_HOUR: int = Field(default=60)
 
     # LLM参数
     LLM_TEMPERATURE: float = Field(default=0.7)

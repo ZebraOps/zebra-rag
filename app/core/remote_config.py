@@ -41,6 +41,8 @@ KEY_MAP: dict[str, str] = {
     "rag.upload.max_mb": "UPLOAD_MAX_MB",
     "rag.upload.max_zip_entries": "UPLOAD_MAX_ZIP_ENTRIES",
     "feature.rag.enabled": "FEATURE_RAG_ENABLED",
+    "rag.rate_limit.query_per_min": "RATE_LIMIT_QUERY_PER_MIN",
+    "rag.rate_limit.ingest_per_hour": "RATE_LIMIT_INGEST_PER_HOUR",
 }
 
 _state = {"version": 0, "source": "file", "last_ok": 0.0, "last_error": ""}

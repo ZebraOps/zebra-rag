@@ -87,6 +87,13 @@ async def add_user_headers(request: Request, call_next):
     response = await call_next(request)
     return response
 
+# 每用户限流：问答按分钟、入库按小时（0 = 不限制）。
+# 放在用户头中间件之外层，所以拿不到 request.state 时退回 X-User-Id 头——
+# 网关转发时会带这个头，本地直连没有，按 anonymous 计（不该被自己挡住）。
+from app.api.rate_limit import rate_limit_middleware  # noqa: E402
+
+app.middleware("http")(rate_limit_middleware)
+
 
 # 根路径
 @app.get("/")
