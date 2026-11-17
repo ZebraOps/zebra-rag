@@ -5,12 +5,13 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.scope import ensure_collection_allowed
@@ -89,6 +90,7 @@ async def upload_zip(
     file: UploadFile = File(...),
     collection_id: int = Form(...),
     doc_type: str = Form("sop"),
+    force: bool = Form(False),
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
 
@@ -124,12 +126,35 @@ async def upload_zip(
 
     results: List[Dict[str, Any]] = []
     ok = chunk_total = 0
+    seen_in_batch: Dict[str, int] = {}   # 正文 MD5 → 本次已导入的 doc_id
     for name in names:
         try:
             text = extract_text(name, zf.read(name)).strip()
             if not text:
                 results.append({"file": name, "ok": False, "error": "没有提取到文本（可能是扫描版 PDF）"})
                 continue
+
+            # 去重：正文完全相同的文档在同一集合里只留一份。
+            # 用 MD5 比对而不是标题：同一篇 SOP 换个文件名（v2 / 副本）导两次，
+            # 检索时两条几乎一样的块会互相挤占 top_k，看起来像「检索不相关」。
+            digest = hashlib.md5(text.encode("utf-8")).hexdigest()
+            if digest in seen_in_batch:
+                results.append({"file": name, "ok": False, "duplicate": True,
+                                "existing_doc_id": seen_in_batch[digest],
+                                "error": "与本次压缩包内另一个文件内容相同，已跳过"})
+                continue
+            if not force:
+                dup = (await db.execute(
+                    select(Document.doc_id, Document.title)
+                    .where(Document.collection_id == collection_id,
+                           func.md5(Document.content) == digest)
+                    .limit(1)
+                )).first()
+                if dup:
+                    results.append({"file": name, "ok": False, "duplicate": True,
+                                    "existing_doc_id": dup[0],
+                                    "error": f"集合里已有内容相同的文档「{dup[1]}」(#{dup[0]})，已跳过"})
+                    continue
 
             doc = Document(
                 title=name.rsplit("/", 1)[-1].rsplit(".", 1)[0][:200],
@@ -148,6 +173,7 @@ async def upload_zip(
             # 不写 status：ZIP 导入的文档保持 draft，由人决定是否发布
             await db.commit()
             ok += 1
+            seen_in_batch[digest] = doc.doc_id
             chunk_total += len(chunks)
             results.append({"file": name, "ok": True, "doc_id": doc.doc_id,
                             "chunks": len(chunks), "chars": len(text)})
@@ -156,6 +182,8 @@ async def upload_zip(
             results.append({"file": name, "ok": False, "error": str(exc)[:200]})
 
     return ResponseModel(
-        data={"total": len(names), "ok": ok, "chunks": chunk_total, "results": results},
-        message=f"导入 {ok}/{len(names)} 个文件，共 {chunk_total} 个切片",
+        data={"total": len(names), "ok": ok, "duplicates": sum(1 for r in results if r.get("duplicate")),
+              "chunks": chunk_total, "results": results},
+        message=f"导入 {ok}/{len(names)} 个文件，共 {chunk_total} 个切片"
+                + (f"，跳过重复 {sum(1 for r in results if r.get('duplicate'))} 个" if any(r.get("duplicate") for r in results) else ""),
     )
