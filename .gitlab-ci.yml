@@ -1,7 +1,16 @@
-# ZebraRAG CI：pytest + pgvector 版的 postgres service（检索用 <=> 距离，普通 postgres 镜像没有 vector 扩展）。
-# 夹具硬锁 PG_DB=zebra_rag_test，并断言库名以 _test 结尾，连不到生产库。
+# ZebraRAG CI
+#
+# verify：pytest 全量（117 用例）+ 真 PostgreSQL（pgvector 镜像）。跑在本机自建 runner 上，
+#         不需要 GitLab 身份验证——但项目必须关掉 shared runner，否则流水线创建阶段就 400。
+# build ：构建并推送服务镜像。默认不自动跑（manual + allow_failure），原因见文件末尾。
 stages:
   - verify
+  - build
+
+variables:
+  REGISTRY: 127.0.0.1:5000
+  IMAGE: zebraops/zebra-rag
+  PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
 
 test:
   stage: verify
@@ -56,3 +65,32 @@ test:
       tconn.close()
       PY
     - python -m pytest -q
+
+# 构建镜像：需要「能跑 docker 的 runner」——本机的 docker executor 做不到（原因见末尾注释）。
+# 用 manual + allow_failure，避免它把每次推送的流水线挂成 pending / red。
+build-image:
+  stage: build
+  image: docker:27-cli
+  tags:
+    - docker-host
+  when: manual
+  allow_failure: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - TAG="${REGISTRY}/${IMAGE}:${CI_COMMIT_SHORT_SHA}"
+    - echo "构建 $TAG"
+    - docker build -t "$TAG" .
+    - docker tag "$TAG" "${REGISTRY}/${IMAGE}:latest"
+    - docker push "$TAG"
+    - docker push "${REGISTRY}/${IMAGE}:latest"
+    - 'curl -s "http://${REGISTRY}/v2/${IMAGE}/tags/list" || true'
+  # 为什么它没在本机 runner 上自动跑：
+  #   1) Windows Docker Desktop 下，job 容器挂 //var/run/docker.sock 会被当 Windows 路径校验
+  #      → "invalid volume specification"（实测）；用 //./pipe/docker_engine 也拿不到 socket
+  #   2) privileged dind 需要 runner 开 privileged，且要拉 docker:dind 镜像（本机拉不动）
+  # 当前做法：构建在宿主上跑 scripts/build-push-image.sh（--push 推送、--run 起容器验 /health）。
+  # 要让它进流水线，二选一：
+  #   A. Docker Desktop 打开 "Expose daemon on tcp://localhost:2375"，作业改
+  #      DOCKER_HOST=tcp://host.docker.internal:2375（runner 已注入 host-gateway）
+  #   B. 另起一个 shell executor 的 Windows runner（原生跑 docker CLI），作业打它的 tag

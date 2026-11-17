@@ -135,6 +135,21 @@
 按**用户**计（网关校验过的 `X-User-Id`），GET 一律放行；`0` = 不限制。
 实现在进程内存里（单实例单进程），多副本部署时要挪到网关/Redis——这点写在注释里，不假装通用。
 
+### 镜像与构建
+
+```
+bash scripts/build-push-image.sh            # 构建（打 <SHA> 与 latest 两个 tag）
+bash scripts/build-push-image.sh --push     # 再推到本机 registry 127.0.0.1:5000/zebraops/zebra-rag
+bash scripts/build-push-image.sh --push --run   # 推完起容器验 /health，然后删掉
+```
+
+实测：镜像 **572MB**、构建约 6 分钟（首次，走清华 pip 源）、容器 `/health` 200 且能连宿主 PG
+（`chunk_models` 从库里读到 `text-embedding-v4`、`embedding_consistent=true`）。
+
+**容器化后要注意一处**：控制面 `agent_api`（4125）只绑 `127.0.0.1`，容器里访问
+`host.docker.internal:4125` 是不通的（`Network is unreachable`），所以容器内 `/health` 会显示
+`config_source=file`。要么把 4125 绑 `0.0.0.0`，要么让两者在同一个 compose 网络里。
+
 ### 部署与依赖（真实端口）
 
 ![部署与依赖](docs/diagrams/rag/d4-deployment.png)
