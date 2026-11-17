@@ -2,6 +2,8 @@
 RAG查询API端点
 """
 import json
+import logging
+import time
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -132,10 +134,33 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
             yield sse("error", {"message": f"{type(exc).__name__}: {exc}"})
             return
 
+        t_stream = time.perf_counter()
+
         if prepared.get("refused"):
+            # 拒答也要落库：拒答率是质量看板上最重要的指标，
+            # 只在「有答案」时才写历史，等于把最该看的信号丢掉了
+            try:
+                from app.models import QueryHistory
+                row = QueryHistory(
+                    user_id=int(user_id) if user_id else None,
+                    query_text=data.question,
+                    answer_text=prepared.get("answer") or "",
+                    source_docs=[],
+                    refused=True,
+                    top_score=prepared.get("best_score"),
+                    hit_count=0,
+                    latency_ms=int((time.perf_counter() - t_stream) * 1000),
+                )
+                db.add(row)
+                await db.commit()
+                await db.refresh(row)
+                qid = row.query_id
+            except Exception as exc:              # noqa: BLE001
+                logging.getLogger(__name__).warning("拒答记录落库失败：%s", exc)
+                qid = prepared.get("query_id")
             yield sse("refused", {"answer": prepared.get("answer"),
                                   "best_score": prepared.get("best_score")})
-            yield sse("done", {"query_id": prepared.get("query_id")})
+            yield sse("done", {"query_id": qid})
             return
 
         sources = prepared.get("sources") or []
@@ -164,6 +189,10 @@ async def rag_query_stream(request: Request, data: QueryRequest, db: AsyncSessio
                 query_text=data.question,
                 answer_text=answer,
                 source_docs=[s.get("doc_id") for s in sources[:5]],
+                refused=False,
+                top_score=round(float(sources[0].get("score") or 0.0), 4) if sources else None,
+                hit_count=len(sources),
+                latency_ms=int((time.perf_counter() - t_stream) * 1000),
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
                 total_tokens=usage.get("total_tokens"),

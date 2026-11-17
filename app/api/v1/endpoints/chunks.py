@@ -145,7 +145,7 @@ async def upload_zip(
             await db.refresh(doc)
 
             chunks = await rag_pipeline.process_document(doc, collection_id, db)
-            doc.status = "processed"
+            # 不写 status：ZIP 导入的文档保持 draft，由人决定是否发布
             await db.commit()
             ok += 1
             chunk_total += len(chunks)

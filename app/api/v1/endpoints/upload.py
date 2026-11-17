@@ -97,7 +97,7 @@ async def upload_document(
     collection_id: int = Form(...),
     doc_type: str = Form("sop"),
     title: str = Form(""),
-    status: str = Form("processed"),  # 兼容旧调用，实际入库后统一为 processed
+    status: str = Form("draft"),  # 业务状态；切片是否成功看返回的 chunks 数
     db: AsyncSession = Depends(get_async_db),
 ) -> Any:
 
@@ -157,9 +157,8 @@ async def upload_document(
         await db.commit()
         raise HTTPException(status_code=502, detail=f"切片入库失败：{exc}") from exc
 
-    # 切完片才可能被检索到，所以入库后的真实状态就是 processed；
-    # 前端那三个状态（草稿/已发布/已归档）是业务标记，不再和切片状态混用。
-    doc.status = "processed"
+    # 不覆盖业务状态：原来写 "processed" 会盖掉上传时选的状态，
+    # 且这个值不在 schema 枚举里（draft|published|archived|failed）。
     await db.commit()
 
     return ResponseModel(

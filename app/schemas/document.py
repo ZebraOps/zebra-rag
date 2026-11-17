@@ -51,7 +51,7 @@ class DocumentCreate(BaseModel):
     title: str = Field(..., max_length=200)
     content: str
     doc_type: str = Field(..., pattern="^(incident|sop|guide|best_practice)$")
-    status: str = Field("draft", pattern="^(draft|published|archived)$")
+    status: str = Field("draft", pattern="^(draft|published|archived|failed)$")
     severity: Optional[str] = Field(None, pattern="^P[0-3]$")
     affected_systems: Optional[List[str]] = None
     tags: Optional[List[str]] = None
@@ -65,7 +65,7 @@ class DocumentUpdate(BaseModel):
     title: Optional[str] = Field(None, max_length=200)
     content: Optional[str] = None
     doc_type: Optional[str] = Field(None, pattern="^(incident|sop|guide|best_practice)$")
-    status: Optional[str] = Field(None, pattern="^(draft|published|archived)$")
+    status: Optional[str] = Field(None, pattern="^(draft|published|archived|failed)$")
     severity: Optional[str] = Field(None, pattern="^P[0-3]$")
     affected_systems: Optional[List[str]] = None
     tags: Optional[List[str]] = None

@@ -77,7 +77,9 @@ async def create_document(
     if doc.collection_id:
         try:
             await rag_pipeline.process_document(doc, collection_id=doc.collection_id, db=db)
-            doc.status = "processed"
+            # 不再把 status 改成 "processed"：那个值不在 schema 枚举里（draft|published|archived），
+            # 前端要专门为它写兼容分支，而且它还会覆盖用户创建时选的状态（选 draft 也被改成 processed）。
+            # 处理成功与否由「有没有 chunks」和 failed 状态表达，status 只表达业务状态。
         except Exception as exc:                          # noqa: BLE001
             from app.core.rag.errors import EmbeddingModelMismatch
             if isinstance(exc, EmbeddingModelMismatch):
@@ -358,7 +360,9 @@ async def process_document(
             return error_response(502, f"切片入库失败：{exc}")
         raise
 
-    doc.status = "processed"
+    # 不动 status：切片是否成功由返回的 chunks 数表达，status 只表达业务状态
+    # （draft / published / archived / failed）。原来写 "processed" 会让前端拿到
+    # schema 之外的值，列表页还得专门兜底。
     await db.commit()
     stats = getattr(rag_pipeline, "last_index_stats", {}) or {}
     detail = ""

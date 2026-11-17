@@ -85,6 +85,10 @@ class RetrievalService:
         # 多选一列原始表达式即可，结果行按位置取 row[1]。
         query = select(Chunk, distance) if with_scores else select(Chunk)
 
+        # 归档文档不参与检索（与 hybrid 保持一致：两条检索路径的过滤条件必须一样，
+        # 否则同一份语料在两路上得到不同结论）
+        archived = select(Document.doc_id).where(Document.status == "archived")
+        query = query.where(Chunk.doc_id.not_in(archived))
         if collection_ids:
             query = query.where(Chunk.collection_id.in_(collection_ids))
         if doc_types:

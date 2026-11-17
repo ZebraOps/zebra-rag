@@ -4,6 +4,7 @@ RAG管道编排
 """
 import hashlib
 import logging
+import time
 from typing import List, Optional
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -251,6 +252,7 @@ class RAGPipeline:
             }
         """
         settings = get_settings()
+        t_start = time.perf_counter()
 
         # top_k 从 API 传进来就用它，没传才退回配置默认值。
         # 原来 QueryRequest.top_k 在校验（1..20）之后被整个丢掉，永远按
@@ -340,7 +342,11 @@ class RAGPipeline:
                 user_id=user_id,
                 query_text=question,
                 answer_text=answer,
-                source_docs=[]
+                source_docs=[],
+                refused=True,
+                top_score=round(float(best), 4),
+                hit_count=0,
+                latency_ms=int((time.perf_counter() - t_start) * 1000),
             )
             db.add(history)
             await db.commit()
@@ -410,6 +416,11 @@ class RAGPipeline:
             query_text=question,
             answer_text=answer,
             source_docs=[chunk.doc_id for chunk in chunks[:5]],
+            # 质量看板靠这四列：没有它们，只能知道「有人问」，不知道「答得好不好」
+            refused=False,
+            top_score=round(float(kept[0][1]), 4) if kept else None,
+            hit_count=len(kept),
+            latency_ms=int((time.perf_counter() - t_start) * 1000),
             prompt_tokens=usage.get("prompt_tokens"),
             completion_tokens=usage.get("completion_tokens"),
             total_tokens=usage.get("total_tokens"),

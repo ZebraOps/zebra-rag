@@ -119,6 +119,9 @@ async def keyword_search(
                 )
                 .limit(top_k)
             )
+            # 归档文档不参与检索：归档意味着「留着备查，别再拿它回答」
+            archived = select(Document.doc_id).where(Document.status == "archived")
+            stmt = stmt.where(Chunk.doc_id.not_in(archived))
             if collection_ids:
                 stmt = stmt.where(Chunk.collection_id.in_(collection_ids))
             if doc_types:

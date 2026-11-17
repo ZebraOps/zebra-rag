@@ -3,7 +3,7 @@
 """
 from datetime import datetime
 
-from sqlalchemy import Column, Integer, String, Text, DateTime, JSON
+from sqlalchemy import Boolean, Column, Float, Integer, String, Text, DateTime, JSON
 
 from app.db.session import Base
 
@@ -77,6 +77,13 @@ class QueryHistory(Base):
     completion_tokens = Column(Integer)
     total_tokens = Column(Integer)
     model_name = Column(String(64))
+
+    # 质量指标：拒答率、top1 相似度、命中数、端到端耗时
+    # 没有这几列时，运营只会看到「今天问了 40 次」，看不出「有 12 次是拒答」
+    refused = Column(Boolean, default=False)
+    top_score = Column(Float)
+    hit_count = Column(Integer)
+    latency_ms = Column(Integer)
 
     # 时间戳
     ctime = Column(DateTime, default=datetime.utcnow)
