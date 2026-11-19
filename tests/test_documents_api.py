@@ -298,17 +298,31 @@ async def test_delete_missing_document_returns_real_404(client):
     assert response.json() == {"code": 404, "message": "Document not found", "data": None}
 
 
-async def test_duplicate_document_is_accepted_twice(client, db_session):
-    """Documents the CURRENT behaviour: no de-duplication on ingest.
+async def test_duplicate_document_is_rejected(client, db_session):
+    """N9 已修：同集合内 title + content 完全相同 → 409，不再建第二条。
 
-    Same title + content creates two independent rows with different ids
-    (see report: "重复文档处理" gap).
+    以前是「老老实实建两条」：两条各自切块、各自嵌入，检索时同一段内容出现两次，
+    既费 token 又让引用来源看起来像两家在说同一件事。
     """
     first = await _create_document(client, title="相同标题", content="相同内容")
-    second = await _create_document(client, title="相同标题", content="相同内容")
+    assert first.status_code == 200
 
-    assert first.json()["data"]["doc_id"] == 1
-    assert second.json()["data"]["doc_id"] == 2
+    second = await _create_document(client, title="相同标题", content="相同内容")
+    assert second.status_code == 409
+    assert "已存在内容完全相同的文档" in second.json()["message"]
+    assert await db_session.scalar(select(func.count(Document.doc_id))) == 1
+
+
+async def test_same_document_in_different_collection_is_allowed(client, db_session):
+    """去重按集合隔离：不同知识库里放同一篇文档是合法的"""
+    c1 = await client.post("/api/collections", json={"name": "集合A", "embedding_model": "m", "chunk_size": 500, "chunk_overlap": 50})
+    c2 = await client.post("/api/collections", json={"name": "集合B", "embedding_model": "m", "chunk_size": 500, "chunk_overlap": 50})
+    id1 = c1.json()["data"]["collection_id"]
+    id2 = c2.json()["data"]["collection_id"]
+
+    a = await _create_document(client, title="跨集合", content="同一段内容", collection_id=id1)
+    b = await _create_document(client, title="跨集合", content="同一段内容", collection_id=id2)
+    assert a.status_code == 200 and b.status_code == 200
     assert await db_session.scalar(select(func.count(Document.doc_id))) == 2
 
 

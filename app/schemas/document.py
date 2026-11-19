@@ -40,6 +40,9 @@ class CollectionResponse(BaseModel):
     org_id: Optional[int] = None
     created_by: Optional[int] = None
     ctime: datetime
+    # 改了 chunk_size / overlap / embedding_model 时，这里带重切结果：
+    # {"documents": N, "rechunked": M, "skipped_reason": "..."}
+    rechunked: Optional[dict] = None
 
     model_config = {"from_attributes": True}
 

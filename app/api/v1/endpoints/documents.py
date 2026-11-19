@@ -46,6 +46,24 @@ async def create_document(
         if await db.get(Collection, data.collection_id) is None:
             return error_response(404, "Collection not found")
 
+    # 文档级去重：同一集合内 title + content 完全相同 = 同一条文档。
+    #
+    # 之前只在「换 embedding 模型」时回 409，重复 POST 会老老实实建两条：
+    # 两条文档各自切块、各自嵌入，检索时同一段内容出现两次，
+    # 既浪费 token 又让「引用来源」看起来像两家在说同一件事。
+    dup_q = select(Document.doc_id).where(
+        Document.title == data.title,
+        Document.content == data.content,
+    )
+    if data.collection_id is None:
+        dup_q = dup_q.where(Document.collection_id.is_(None))
+    else:
+        dup_q = dup_q.where(Document.collection_id == data.collection_id)
+    dup = (await db.execute(dup_q.limit(1))).scalar_one_or_none()
+    if dup is not None:
+        return error_response(
+            409, f"同一集合内已存在内容完全相同的文档（doc_id={dup}）；如需修改请走更新接口")
+
     # 创建文档对象
     doc = Document(
         title=data.title,
