@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/PostgreSQL-15+-4169E1?logo=postgresql&logoColor=white" />
   <img src="https://img.shields.io/badge/pgvector-Latest-FF6B6B?logo=postgresql&logoColor=white" />
   <img src="https://img.shields.io/badge/SQLAlchemy-2.0-CC2927?logo=sqlalchemy&logoColor=white" />
-  <img src="https://img.shields.io/badge/License-MIT-green" />
+  <img src="https://img.shields.io/badge/License-Apache%202.0-blue" />
 </div>
 
 ---
@@ -811,7 +811,7 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 
 ## 📄 License
 
-本项目采用 MIT 许可证，详见 [LICENSE](./LICENSE) 文件。
+本项目采用 Apache License 2.0，详见 [LICENSE](./LICENSE) 与 [NOTICE](./NOTICE)。
 
 ## 🧪 测试与质量现状
 
