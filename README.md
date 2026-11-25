@@ -167,7 +167,7 @@ bash scripts/build-push-image.sh --push --run   # 推完起容器验 /health，�
 > 4 张图的源文件在本仓库 `docs/diagrams/rag/`（SeeCode JSON，改字可重出），
 > 更详细的「节点 → 代码位置」对照表见 `ZebraAgent/docs/RAG-ARCHITECTURE.md`。
 
-**当前状态（2026-11-16 实测）**：RAG **已接入网关与小马**，不再是孤岛。
+**RAG 已接入网关与小马**。
 
 | 接线点 | 状态 | 证据 |
 |---|---|---|
@@ -175,8 +175,6 @@ bash scripts/build-push-image.sh --push --run   # 推完起容器验 /health，�
 | MCP 工具 | ✅ 3 个：`rag_query`(POST `/rag/query`)、`rag_documents`(GET `/rag/documents`)、`rag_document_create`(POST `/rag/documents`) | `agent_tool` 表 3 行，`service=rag` |
 | 小马可调用 | ✅ | `python mcp_server/rag_tool_check.py` 返回 5 步重启流程 + 出处《重启服务 SOP v3》+ `query_id=986` |
 
-> 历史上的「孤岛」描述写于 2026-11-03（`a302a4f`），当时网关确实没有 `/rag` 路由、也没有 MCP 工具；
-> 这两件事已在 2026-11 补齐并实测通过。看到旧文档里写「404」的，属于过期信息。
 
 ---
 
@@ -396,7 +394,7 @@ MCP 侧对应一个工具 `rag_query`（见 ZebraAgent 仓库 `mcp_server/zebra_
 
 所以现在有三道保护：
 
-1. **`chunks.embedding_model` 记下每块用的是哪个模型**（2026-11 新增）；
+1. **`chunks.embedding_model` 记下每块用的是哪个模型**；
 2. **入库时校验**：库里只要还有别的模型的向量，`process` / 改正文 / 上传一律返回 **409**，并给出修法，不再静默写入；
 3. **`GET /health` 暴露一致性**：
 
@@ -702,8 +700,6 @@ ZebraGateway (Go + Gin)       ← API 网关
          Python 3.11 + FastAPI 0.115
          PostgreSQL + pgvector
          腾讯 CodingPlan glm-5
-
-ZebraDeployment               ← Docker Compose 基础设施
     ├── PostgreSQL 17          ← 数据持久化
     │   ├── zebra_rbac
     │   ├── zebra_gateway
@@ -843,16 +839,16 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 本仓库**不含任何真实凭据**：
 
 - `.env` / `deploy/local/stack.env` 已从版本库移除并加入 `.gitignore`，只保留 `.env.example` / `stack.env.example` 模板。
-- 配置文件（`config/configs.yaml`）中的 `DatabaseURL`、`JWTSecret`、`JenkinsPass`、`GitLabToken`、`redis.password` 等字段已清空，一律由环境变量注入。
+- 敏感配置（模型 API key、数据库口令、JWT 密钥）一律由环境变量或平台配置中心注入。
 - 需要本地运行时：`cp .env.example .env` 后填自己的值。
 
 | 变量 | 用途 |
 |---|---|
-| `SECRET_KEY` / `ZEBRA_GW_APP_JWTSECRET` | JWT 签名密钥，RBAC 与 Gateway 必须一致 |
-| `PG_*` / `ZEBRA_APP_DATABASEURL` | PostgreSQL 连接 |
-| `ZEBRA_APP_JENKINSPASS`、`ZEBRA_APP_GITLABTOKEN` | 外部系统凭据 |
+| `SECRET_KEY` | JWT 签名密钥（与 ZebraRBAC 共享，验签用） |
+| `PG_SERVER` / `PG_USER` / `PG_PASSWORD` / `PG_DB` | PostgreSQL 连接（`zebra_rag` 库） |
+| `OPENAI_API_KEY` / `OPENAI_API_BASE` | 模型 provider（运行时可由 `platform_config` 的 `rag.llm.*` / `rag.embedding.*` 覆盖，只写不读） |
 
-> 历史提交里可能仍残留早期明文口令。仓库为私有，但**建议轮换** Jenkins / GitLab / PG 口令，并把轮换后的值只放在本地 `.env`。
+> 历史提交里可能仍残留早期明文值。仓库为私有，但建议轮换模型 key 与 PG 口令。
 
 ## 🔗 相关仓库
 
@@ -860,15 +856,19 @@ INSERT INTO functions (func_name, uri, method_type, status) VALUES
 
 | 仓库 | 角色 |
 |---|---|
-| [ZebraAdmin](https://gitlab.com/zebra-ops/zebra-admin) | 前端控制台 |
-| [ZebraGateway](https://gitlab.com/zebra-ops/zebra-gateway) | API 网关（鉴权 + 反向代理） |
-| [ZebraRBAC](https://gitlab.com/zebra-ops/zebra-rbac) | 身份与权限中心 |
-| [ZebraCICD](https://gitlab.com/zebra-ops/zebra-cicd) | 发布 / K8s 执行中枢 |
-| [ZebraRAG](https://gitlab.com/zebra-ops/zebra-rag) | 知识库与检索 |
-| [ZebraAgent](https://gitlab.com/zebra-ops/zebra-agent) | AI 层：MCP 工具面 + 小马助手 |
+| [zebra-admin](https://gitlab.com/zebra-ops/zebra-admin) | 前端控制台 |
+| [zebra-gateway](https://gitlab.com/zebra-ops/zebra-gateway) | 网关（鉴权 + 反代） |
+| [zebra-rbac](https://gitlab.com/zebra-ops/zebra-rbac) | 身份与权限中心 |
+| [zebra-cicd](https://gitlab.com/zebra-ops/zebra-cicd) | 发布 / K8s 执行中枢 |
+| [zebra-rag](https://gitlab.com/zebra-ops/zebra-rag) | 知识库与检索（本仓库） |
+| [zebra-agent](https://gitlab.com/zebra-ops/zebra-agent) | AI 层：MCP 工具面 + 小马助手 |
+| [zebra-alert](https://gitlab.com/zebra-ops/zebraalert) | 告警接入与响应 |
+| [zebra-job](https://gitlab.com/zebra-ops/zebrajob) | 调度与编排 |
+| [zebra-ops](https://gitlab.com/zebra-ops/zebraops) | 项目门面 + 一键演示栈 |
+| [zebra-web](https://gitlab.com/zebra-ops/zebraweb) | 官网 |
 
 ## 📚 文档
 
 - 设计系统与前端规范：`DESIGN.md`
-- 平台总览、AI Native 改造记录、运维手册：Notion「ZebraOps」空间
-- 本机落地笔记（含踩坑记录）：Obsidian vault `NumaStudio/300_Engineering/zebra-ops/`
+- 平台架构、AI Native 设计、运维手册、路线图：`ZebraAgent/docs/`（ARCHITECTURE / AI-NATIVE / OPERATIONS / ROADMAP）
+- 项目门面与一键演示栈：`../zebra-ops`
