@@ -16,7 +16,7 @@ database:
 
 # JWT配置（必须与ZebraGateway和ZebraRBAC一致）
 jwt:
-  secret_key: "dev-only-change-me="
+  secret_key: "dev-only-change-me"
   algorithm: "HS256"
   access_token_expire_minutes: 11520
 

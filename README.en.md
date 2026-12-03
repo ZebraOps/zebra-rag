@@ -189,7 +189,7 @@ PG_PASSWORD=your_password
 PG_DB=zebra_rag
 
 # JWT configuration (must match ZebraGateway)
-SECRET_KEY=dev-only-change-me=
+SECRET_KEY=dev-only-change-me
 ALGORITHM=HS256
 
 # Tencent CodingPlan API configuration
@@ -270,7 +270,7 @@ database:
   database: zebra_rag
 
 jwt:
-  secret_key: dev-only-change-me=
+  secret_key: dev-only-change-me
   algorithm: HS256
   access_token_expire_minutes: 11520
 

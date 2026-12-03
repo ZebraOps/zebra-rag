@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     PG_DB: str = Field(default="zebra_rag")
 
     # JWT配置
-    SECRET_KEY: str = Field(default="dev-only-change-me=")
+    SECRET_KEY: str = Field(default="dev-only-change-me")
     ALGORITHM: str = Field(default="HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=11520)
 

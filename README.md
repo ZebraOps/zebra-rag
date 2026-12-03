@@ -226,7 +226,7 @@ PG_PASSWORD=your_password
 PG_DB=zebra_rag
 
 # JWT 配置（须与 ZebraGateway 保持一致）
-SECRET_KEY=dev-only-change-me=
+SECRET_KEY=dev-only-change-me
 ALGORITHM=HS256
 
 # 腾讯 CodingPlan API 配置
@@ -307,7 +307,7 @@ database:
   database: zebra_rag
 
 jwt:
-  secret_key: dev-only-change-me=
+  secret_key: dev-only-change-me
   algorithm: HS256
   access_token_expire_minutes: 11520
 
