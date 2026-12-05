@@ -24,10 +24,10 @@
 | [ZebraCICD](https://github.com/ZebraOps/zebra-cicd) | Applications, builds, releases, K8s clusters and hosts | 4123 |
 | [**ZebraRAG**](https://github.com/ZebraOps/zebra-rag) | Knowledge base, chunking, retrieval, evaluation | 4124 |
 | [ZebraAgent](https://github.com/ZebraOps/zebra-agent) | Agent, MCP tool surface, XiaoMa assistant | 4125 |
-| [ZebraAlert](https://github.com/ZebraOps/zebraalert) | Alert ingest, normalize, noise control, on-call, incidents | 4127 |
-| [ZebraJob](https://github.com/ZebraOps/zebrajob) | Scheduler kernel, multi-step orchestration, approvals, retries | 4128 |
+| [ZebraAlert](https://github.com/ZebraOps/zebra-alert) | Alert ingest, normalize, noise control, on-call, incidents | 4127 |
+| [ZebraJob](https://github.com/ZebraOps/zebra-job) | Scheduler kernel, multi-step orchestration, approvals, retries | 4128 |
 | [ZebraAdmin](https://github.com/ZebraOps/zebra-admin) | Web console (React, the only frontend) | 4120 |
-| [ZebraWeb](https://github.com/ZebraOps/zebraweb) | Website (static single page, bilingual) | 5173 |
+| [ZebraWeb](https://github.com/ZebraOps/zebra-web) | Website (static single page, bilingual) | 5173 |
 | [ZebraDemo](https://github.com/ZebraOps/zebraops) | Demo stack orchestration + project overview | 8080 |
 
 ## 📖 Project Introduction
@@ -897,10 +897,10 @@ The platform is split by repository, all hosted in the private ZebraOps GitLab g
 | [zebra-cicd](https://github.com/ZebraOps/zebra-cicd) | Release / Kubernetes execution hub |
 | [zebra-rag](https://github.com/ZebraOps/zebra-rag) | Knowledge base and retrieval (this repo) |
 | [zebra-agent](https://github.com/ZebraOps/zebra-agent) | AI layer: MCP tool surface + assistant |
-| [zebra-alert](https://github.com/ZebraOps/zebraalert) | Alert intake and response |
-| [zebra-job](https://github.com/ZebraOps/zebrajob) | Scheduler and orchestration |
+| [zebra-alert](https://github.com/ZebraOps/zebra-alert) | Alert intake and response |
+| [zebra-job](https://github.com/ZebraOps/zebra-job) | Scheduler and orchestration |
 | [zebra-ops](https://github.com/ZebraOps/zebraops) | Project front door + one-command demo stack |
-| [zebra-web](https://github.com/ZebraOps/zebraweb) | Marketing site |
+| [zebra-web](https://github.com/ZebraOps/zebra-web) | Marketing site |
 
 ## 📚 Documentation
 
