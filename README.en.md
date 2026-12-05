@@ -38,7 +38,7 @@ keyword, weighted RRF) followed by rerank**; generation goes through an OpenAI-c
 (`glm-5.2` / `text-embedding-v4` / `gte-rerank-v2` in the deployed platform). Models and thresholds are
 hot-reloadable through the platform config centre.
 
-> Project Repository: [https://github.com/ZebraOps/ZebraRAG](https://github.com/ZebraOps/ZebraRAG)
+> Project Repository: [https://github.com/ZebraOps/zebra-rag](https://github.com/ZebraOps/zebra-rag)
 
 ---
 
@@ -162,7 +162,7 @@ must move to the gateway or Redis, which is noted in the source rather than pret
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/ZebraOps/ZebraRAG.git
+git clone https://github.com/ZebraOps/zebra-rag.git
 cd ZebraRAG
 ```
 
